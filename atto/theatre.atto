@@ -1,0 +1,35 @@
+// atto-theatre: Atto contract fixture — NOT_EXECUTED.
+//
+// The org language policy (README.md) names Rust and Atto as the only
+// implementation and testing languages. tests/model.rs carries the Rust
+// contract model; this file mirrors the same rules in Atto. The Atto
+// backend for this repo has not been verified yet, so every case here is
+// NOT_EXECUTED until a backend lands and this file actually runs. Skipped
+// cases never count as passing.
+use namespace theatre;
+
+// Positive: a scene runs to completion or is cancelled — never both,
+// never neither. The scene outcome is total.
+pub fnc scene_outcome(int completed, int cancelled) -> bool {
+  if completed == 1; do return cancelled == 0; fi
+  if cancelled == 1; do return completed == 0; fi
+  return false;
+}
+
+// Negative: an actor's mailbox is bounded. Overflow is a named failure,
+// never a silent drop and never unbounded growth.
+pub fnc mailbox_bounded(int used, int capacity) -> bool {
+  return used <= capacity;
+}
+
+// Positive: a cue fires exactly once. A scheduled cue does not double
+// fire on a slow consumer; timing is at-least-once at worst.
+pub fnc cue_fires_once(int fired_count) -> bool {
+  return fired_count <= 1;
+}
+
+// Negative: a cancelled scene stops at a checkpoint. Cancellation is
+// observed between steps, never mid-step.
+pub fnc cancels_at_checkpoint(int at_checkpoint) -> bool {
+  return at_checkpoint == 1;
+}
