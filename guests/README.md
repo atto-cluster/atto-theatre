@@ -56,6 +56,12 @@ of it can save nothing, so it answers nothing and ends.
 ## What it guarantees
 
 - One caller's calls to one remote actor run in order, one at a time.
+- A call on the wrong route leaves the active connection and its remembered
+  answer in place. A new epoch may reuse the old incarnation number. A proxy
+  treats that as a change of owner even if the number matches.
+- The proxy, the doors and the journal counter serialize their own messages.
+  After activation, unexpected replay messages close the journal counter
+  without publishing a change.
 - A call runs at most once in one owner process, however often it is sent again.
 - Without a journal, a call is never sent again to a *new* owner if the last one may
   have run it. Its outcome is then `Unknown`. A call that certainly did not run goes to

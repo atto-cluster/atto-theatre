@@ -107,7 +107,7 @@ fn main() {
         }
         std::process::exit(child.wait().ok().and_then(|s| s.code()).unwrap_or(1));
     });
-    let mut listening = false;
+    let mut grant = None;
     for line in lines(io::stdin().lock()) {
         let words: Vec<&str> = line.split(' ').collect();
         let (["owner", epoch, incarnation], true) =
@@ -116,7 +116,15 @@ fn main() {
             print(format_args!("unreadable {line}"));
             continue;
         };
-        if !listening {
+        let offered = (number(epoch).unwrap(), number(incarnation).unwrap());
+        if let Some((current, owner)) = grant {
+            if offered.0 < current || offered == (current, owner) {
+                continue;
+            }
+            if offered.0 == current {
+                stop("two owners for one epoch");
+            }
+        } else {
             // In a journal: now it has every event, and the last owner can add no more.
             let _ = open.recv();
         }
@@ -128,18 +136,18 @@ fn main() {
                 .program
                 .tell(format_args!("owner {epoch} {incarnation}")),
         }
-        if listening && stage.journal.is_some() {
+        if grant.is_some() && stage.journal.is_some() {
             // Hand over. Otherwise the next owner waits until this one is silent.
             stage.program.finish();
         }
-        if !listening {
+        if grant.is_none() {
             // Not earlier: a call must never come before the epoch that it is
             // checked against.
-            listening = true;
+            grant = Some(offered);
             let socket = TcpListener::bind(&address).unwrap_or_else(|e| stop(&e.to_string()));
             print(format_args!("listening {}", socket.local_addr().unwrap()));
             let stage = stage.clone();
-            thread::spawn(move || stage.listen(&socket));
+            thread::spawn(move || stage.listen(&socket, offered));
         }
     }
     // Nobody can tell this process about a newer owner any more, so it must not go on.
@@ -147,7 +155,7 @@ fn main() {
 }
 
 impl Stage {
-    fn listen(self: Arc<Self>, socket: &TcpListener) {
+    fn listen(self: Arc<Self>, socket: &TcpListener, grant: (u64, u64)) {
         loop {
             let Ok((stream, _)) = socket.accept() else {
                 thread::sleep(Duration::from_millis(50));
@@ -160,13 +168,13 @@ impl Stage {
             let stage = self.clone();
             thread::spawn(move || {
                 // Every way out closes the connection. The proxy then resends.
-                let _ = stage.serve(stream);
+                let _ = stage.serve(stream, grant);
                 stage.connections.fetch_sub(1, Ordering::SeqCst);
             });
         }
     }
 
-    fn serve(&self, stream: TcpStream) -> Option<()> {
+    fn serve(&self, stream: TcpStream, grant: (u64, u64)) -> Option<()> {
         let (peer, mut io) = self.listener.identify(stream).ok()?;
         let senders = &self.senders[peer as usize - 1];
         io.sock.set_read_timeout(Some(self.idle)).ok()?;
@@ -175,7 +183,19 @@ impl Stage {
             let (session, body) = self
                 .read(&call)
                 .filter(|_| senders.contains(&call.sender))?;
-            let answer = self.wait(session, &call, io.sock.try_clone().ok()?);
+            // Return a misrouted call before it can displace another
+            // connection. The actor still checks for later handoffs.
+            if (call.epoch, call.incarnation) != grant {
+                let stale = Frame {
+                    kind: Kind::Stale,
+                    payload: vec![],
+                    ..call
+                };
+                stale.write(&mut io).ok()?;
+                io.flush().ok()?;
+                continue;
+            }
+            let answer = self.wait(session, &call, io.sock.try_clone().ok()?)?;
             let Frame {
                 sender,
                 epoch,
@@ -219,7 +239,7 @@ impl Stage {
     }
 
     /// A sender has one call at a time, so its newest connection replaces the last.
-    fn wait(&self, session: u64, call: &Frame, socket: TcpStream) -> Receiver<Frame> {
+    fn wait(&self, session: u64, call: &Frame, socket: TcpStream) -> Option<Receiver<Frame>> {
         let (answer, receiver) = sync_channel(1);
         let waiter = Waiter {
             session,
@@ -228,12 +248,14 @@ impl Stage {
             socket,
         };
         let mut waiting = self.waiting.lock().unwrap();
-        // An older run of the sender must not push out a newer one.
-        if waiting
-            .get(&call.sender)
-            .is_some_and(|w| w.session > session)
-        {
-            return receiver;
+        // A late call cannot replace a newer waiter. An exact retry can
+        // inherit an answer only if it carries the same request.
+        if waiting.get(&call.sender).is_some_and(|w| {
+            let before = (w.session, w.call.correlation);
+            let incoming = (session, call.correlation);
+            before > incoming || (before == incoming && w.call != *call)
+        }) {
+            return None;
         }
         if let Some(old) = waiting.insert(call.sender, waiter) {
             let same = old.socket.peer_addr().ok() == waiting[&call.sender].socket.peer_addr().ok();
@@ -241,7 +263,7 @@ impl Stage {
                 let _ = old.socket.shutdown(Shutdown::Both);
             }
         }
-        receiver
+        Some(receiver)
     }
 
     /// Pass on `KIND SENDER SESSION ID TEXT`. Without a connection that waits for it

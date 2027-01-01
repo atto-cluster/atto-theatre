@@ -40,7 +40,7 @@ define actor Counter as
   }
 end
 
-define actor Door as
+define serial actor Door as
   state {
     let int sender = 0;
     let ActorRef<Counter> counter;
@@ -82,22 +82,24 @@ define actor Door as
           if fresh do s.answered = true; s.reply = reply; fi
           return fresh;
         });
-        if waited do self.say("processed", id, reply); fi
+        if waited do self.say("processed", session, id, reply); fi
       }
     end
   }
 end
 
-mtd (self: Door) say(String kind, int id, String text): void {
+mtd (self: Door) say(String kind, int session, int id, String text): void {
   val sender = self.handle_state(critical-read |s| -> s.sender);
-  val session = self.handle_state(critical-read |s| -> s.session);
   stdio.println(kind + " " + to_string(sender) + " " + to_string(session) + " " + to_string(id) + " " + text);
 }
 
 mtd (mut self: Door) deliver(int session, int epoch, int incarnation, int id, String body): void {
-  val heard = self.handle_state(critical-read |s| -> delivery.session(s.session, session));
+  // A misrouted or invalid call cannot retire the current session's answer.
+  val heard = self.handle_state(critical-read |s| -> delivery.call_session(
+    s.session, session, id, !s.closed && delivery.same_owner(s.epoch, s.incarnation, epoch, incarnation)));
   // Nobody waits for an answer in an earlier session.
   if heard == 2 do return; fi
+  if heard == 3 do self.say("returned", session, id, to_string(epoch)); return; fi
   if heard == 1 do
     self.handle_state(critical-write |s| -> { s.session = session; s.last = 0; s.request = ""; s.answered = false; });
   fi
@@ -116,9 +118,9 @@ mtd (mut self: Door) deliver(int session, int epoch, int incarnation, int id, St
       on Unbound -> { panic! new Error("a call came before the door's reference"); }
     end
   fi
-  if verdict == 1 do self.say("processed", id, self.handle_state(critical-read |s| -> s.reply)); fi
-  if verdict == 3 do self.say("refused", id, "conflict"); fi
-  if verdict == 4 do self.say("returned", id, to_string(epoch)); fi
+  if verdict == 1 do self.say("processed", session, id, self.handle_state(critical-read |s| -> s.reply)); fi
+  if verdict == 3 do self.say("refused", session, id, "conflict"); fi
+  if verdict == 4 do self.say("returned", session, id, to_string(epoch)); fi
 }
 
 // Digits only, or zero.

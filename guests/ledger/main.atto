@@ -39,7 +39,7 @@ fnc closed(): int { return 3; }
 // that the proxy must hear nothing about.
 fnc reply(String op, String words): void { stdio.println("reply counter " + op + " " + words); }
 
-define actor Counter as
+define serial actor Counter as
   state {
     let int total = 0;
     // Events so far, and those since the last snapshot.
@@ -59,14 +59,20 @@ define actor Counter as
     val phase = self.handle_state(critical-read |s| -> s.phase);
     do match mail.value over
       on Restore { count, total } -> {
+        if phase != loading() do self.close(); return; fi
         self.handle_state(critical-write |s| -> { s.total = total; s.head = count; });
       }
       on Event { change } -> {
+        if phase != loading() do self.close(); return; fi
         self.handle_state(critical-write |s| -> { s.total = s.total + change; s.head = s.head + 1; s.recent = s.recent + 1; });
       }
-      on Page -> { stdio.println("at counter " + to_string(self.handle_state(critical-read |s| -> s.head))); }
+      on Page -> {
+        if phase != loading() do self.close(); return; fi
+        stdio.println("at counter " + to_string(self.handle_state(critical-read |s| -> s.head)));
+      }
       on Ready -> {
-        if phase == loading() do self.handle_state(critical-write |s| -> { s.phase = open(); }); fi
+        if phase != loading() do self.close(); return; fi
+        self.handle_state(critical-write |s| -> { s.phase = open(); });
         self.advance();
       }
       on Handle { op, body } -> {
@@ -167,7 +173,7 @@ mtd (mut self: Counter) close(): void {
 
 // Stands before the counter for one remote sender and turns away what is late. It
 // forgets with its process, and that is safe: the journal remembers every call.
-define actor Door as
+define serial actor Door as
   state {
     let ActorRef<Counter> counter;
     // The first owner that this process hears of is itself.
@@ -201,9 +207,12 @@ define actor Door as
 end
 
 mtd (mut self: Door) deliver(String op, int session, int epoch, int incarnation, int id, String body): void {
-  val heard = self.handle_state(critical-read |s| -> delivery.session(s.session, session));
+  // A misrouted or invalid call cannot retire the current session's answer.
+  val heard = self.handle_state(critical-read |s| -> delivery.call_session(
+    s.session, session, id, !s.closed && delivery.same_owner(s.epoch, s.incarnation, epoch, incarnation)));
   // Nobody waits for an answer in an earlier session.
   if heard == 2 do reply(op, "none"); return; fi
+  if heard == 3 do reply(op, "returned " + to_string(epoch)); return; fi
   if heard == 1 do self.handle_state(critical-write |s| -> { s.session = session; s.last = 0; }); fi
   // The journal compares the bodies and has the answers.
   val verdict = self.handle_state(critical-read |s| -> delivery.admit(

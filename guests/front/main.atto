@@ -36,7 +36,7 @@ define enum Friend { Nobody, Remote { proxy: ActorRef<Proxy> } }
 
 // One caller's calls to one remote actor, in order. State cannot hold an array of
 // references, so each caller has a proxy of its own.
-define actor Proxy as
+define serial actor Proxy as
   state {
     let String name = "";
     let ActorRef<Caller> caller;
@@ -52,7 +52,7 @@ define actor Proxy as
     let int id = 0;
     let int state = -1;
     let int writes = 0;
-    let int written_to = 0;
+    let int written_epoch = 0;
     // All writes went to owners with a journal.
     let bool kept = true;
     // Calls behind it, each as "token body ".
@@ -122,10 +122,10 @@ mtd (mut self: Proxy) give_up(): void {
 }
 
 mtd (mut self: Proxy) take_back(int id): void {
-  val waiting = self.handle_state(critical-write |s| -> { s.up = false; return s.state >= 0 && s.id == id; });
+  val waiting = self.handle_state(critical-read |s| -> s.id == id);
   val next = self.handle_state(critical-read |s| -> delivery.after_return(s.state, s.writes));
   if !waiting || next < 0 do return; fi
-  self.handle_state(critical-write |s| -> { s.state = next; s.writes = s.writes - 1; });
+  self.handle_state(critical-write |s| -> { s.up = false; s.state = next; s.writes = s.writes - 1; });
 }
 
 mtd (mut self: Proxy) answer(int id, Outcome outcome): void {
@@ -173,7 +173,8 @@ mtd (mut self: Proxy) advance(): void {
     val up = self.handle_state(critical-read |s| -> s.up);
     val given_up = self.handle_state(critical-read |s| -> s.given_up);
     val writes = self.handle_state(critical-read |s| -> s.writes);
-    val same = self.handle_state(critical-read |s| -> s.written_to == s.incarnation);
+    // route_accepts binds each epoch to a single incarnation.
+    val same = self.handle_state(critical-read |s| -> s.written_epoch == s.epoch);
     val restored = self.handle_state(critical-read |s| -> s.kept && s.journal);
     // Waiting for its answer.
     if state == 1 do return; fi
@@ -194,7 +195,7 @@ mtd (mut self: Proxy) write(): void {
   val line = self.handle_state(critical-write |s| -> {
     s.state = 1;
     s.writes = s.writes + 1;
-    s.written_to = s.incarnation;
+    s.written_epoch = s.epoch;
     s.kept = s.kept && s.journal;
     return s.name + " " + to_string(s.id) + " " + to_string(s.epoch) + " " + to_string(s.incarnation) + " " + s.body;
   });

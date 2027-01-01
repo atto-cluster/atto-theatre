@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-common-source
-          ref: 819ecfd034316366a0fe907585e262686439d6fe
+          ref: 486723c369cddf4f8090c3ce6951795771655c89
           path: common
           persist-credentials: false
       - uses: actions/checkout@v4

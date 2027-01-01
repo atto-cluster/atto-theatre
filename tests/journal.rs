@@ -358,3 +358,56 @@ fn every_call_runs_once_while_owners_and_connections_die() {
     assert!(processed > 0 && owners > 1);
     assert!((processed..=processed + doubt).contains(&total));
 }
+
+#[test]
+fn a_misrouted_session_does_not_supersede_the_journal_caller() {
+    let mut ledger = ledger();
+    ledger.tell("ready counter");
+    for (input, answer) in [
+        ("ask counter owner owner 2 11", "reply counter owner none"),
+        (
+            "ask counter 1-6-1 deliver 1 11 add:7",
+            "reply counter 1-6-1 returned 1",
+        ),
+        (
+            "ask counter 1-5-1 deliver 2 11 add:3",
+            "append counter 1-5-1 0 add:3 3 total:3",
+        ),
+        (
+            "saved counter 1-5-1",
+            "reply counter 1-5-1 processed total:3",
+        ),
+    ] {
+        ledger.tell(input);
+        assert_eq!(
+            ledger.lines.recv_timeout(Duration::from_secs(10)).unwrap(),
+            answer
+        );
+    }
+}
+
+#[test]
+fn recovery_messages_cannot_change_an_open_counter() {
+    for late in [
+        "restore counter 1 v1:20",
+        "event counter 8",
+        "page counter",
+        "ready counter",
+    ] {
+        let mut ledger = ledger();
+        ledger.tell("ready counter");
+        ledger.tell("ask counter owner owner 2 11");
+        let wait = Duration::from_secs(10);
+        assert_eq!(
+            ledger.lines.recv_timeout(wait).unwrap(),
+            "reply counter owner none"
+        );
+        ledger.tell(late);
+        ledger.tell("ask counter 1-5-1 deliver 2 11 add:3");
+        assert_eq!(
+            ledger.lines.recv_timeout(wait).unwrap(),
+            "reply counter 1-5-1 none",
+            "{late}"
+        );
+    }
+}
