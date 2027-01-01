@@ -1,0 +1,108 @@
+name: Proxy actors on separate hosts
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  machines:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: cable and takeover, test: "a_call_needs_the_cable an_owner_without_a_cable", seed: 1}
+          - {name: pulled cables 1, test: no_call_runs_twice, seed: 1}
+          - {name: pulled cables 2, test: no_call_runs_twice, seed: 2}
+          - {name: control that runs repeats, test: no_call_runs_twice, seed: 1, control: memory}
+          - {name: journal takeover, test: the_journal_carries, seed: 1}
+          - {name: moving actor 1, test: a_moving_actor, seed: 1}
+          - {name: moving actor 2, test: a_moving_actor, seed: 2}
+          - {name: control that counts repeats, test: a_moving_actor, seed: 1, control: journal}
+    name: machines (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: theatre
+          persist-credentials: false
+      # The same pins as in proxies.yml.
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.cranelift
+          ref: a8dd8f4ca34e4bb384ae2307e4bba6639bd11408
+          path: compiler
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: f295bbca472e09c2a2603e0ccb408739abc315c8
+          path: runtime
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-open-infra/atto-eventlog.rs
+          ref: 000a49d19888b4caecf548cec2dcbc5f6192f933
+          path: eventlog
+          persist-credentials: false
+      - name: Prepare the slow network
+        run: |
+          set -eu
+          # Some images have this module in another package.
+          sudo modprobe sch_netem || {
+            sudo apt-get update -q
+            sudo apt-get install -qy "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+      - name: Break the rule against repeats, for the controls
+        if: matrix.control
+        working-directory: theatre/guests
+        run: |
+          set -eu
+          case "${{ matrix.control }}" in
+            memory) file=delivery.atto
+              sed -i "s/return answered ? 1 : 2;/return 0;/" $file ;;
+            journal) file=ledger/main.atto
+              sed -i "s/on Repeated { op, reply } -> {/& self.handle_state(critical-write |s| -> { s.total = s.total + s.change; });/" $file ;;
+          esac
+          test "$(git diff --numstat $file | cut -f1)" = 1
+      - run: cargo build --locked --bin orescranelift
+        working-directory: compiler
+      - name: Compile the actors to native programs
+        run: theatre/guests/build.sh compiler runtime programs
+      - name: Build the programs of the journal
+        working-directory: eventlog
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/journal
+        run: |
+          set -eu
+          sudo apt-get update -q
+          sudo apt-get install -qy libsqlite3-dev
+          cargo build --locked --manifest-path net/Cargo.toml --bins
+          cargo build --locked --manifest-path integration/owner/Cargo.toml --bins
+      - name: Test them on separate hosts
+        working-directory: theatre
+        env:
+          ATTO_FRONT: ${{ github.workspace }}/programs/front/native-cli
+          ATTO_STAGE: ${{ github.workspace }}/programs/stage/native-cli
+          ATTO_LEDGER: ${{ github.workspace }}/programs/ledger/native-cli
+          ATTO_JOURNAL_NODE: ${{ github.workspace }}/journal/debug/atto-eventlog-net
+          ATTO_JOURNAL_OWNER: ${{ github.workspace }}/journal/debug/atto-eventlog-owner
+          ATTO_CHAOS_SEED: ${{ matrix.seed }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo --preserve-env=ATTO_FRONT,ATTO_STAGE,ATTO_LEDGER,ATTO_JOURNAL_NODE,ATTO_JOURNAL_OWNER,ATTO_CHAOS_SEED
+        run: |
+          set -eu
+          rustfmt --check --edition 2021 tests/machines.rs
+          cargo clippy --features journal --test machines -- -D warnings
+          run() {
+            cargo test --features journal --test machines -- \
+              --ignored --nocapture --test-threads 1 ${{ matrix.test }}
+          }
+          if [ -z "${{ matrix.control }}" ]; then run; exit; fi
+          if run > control.log 2>&1; then
+            tail -5 control.log; echo "repeats did no harm, so this test proves nothing"; exit 1
+          fi
+          tail -20 control.log
+          # It must fail because a call ran twice, and not for another reason.
+          grep -q 'a call ran twice' control.log
