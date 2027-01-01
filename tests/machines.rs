@@ -356,6 +356,8 @@ fn an_owner_without_a_cable_is_replaced_on_another_host() {
     front.route("alice", &old);
     front.route("bob", &new);
     assert_eq!(front.call("alice", "add:1"), "processed total:21");
+    // His proxy had given up. It refuses calls until it has the new connection.
+    assert_eq!(front.total("bob"), 21);
     assert_eq!(front.call("bob", "add:1"), "processed total:22");
 }
 
