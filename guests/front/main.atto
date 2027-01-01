@@ -15,8 +15,9 @@ define enum Outcome {
 define enum ProxyMail {
   // From the caller.
   Call { token: String, body: String },
-  // From the carrier. It is connected to this owner of the remote actor.
-  Up { epoch: int, incarnation: int },
+  // From the carrier. It is connected to this owner of the remote actor. With
+  // `journal`, the next owner knows every call that this one ran.
+  Up { epoch: int, incarnation: int, journal: bool },
   Down,
   // There was no connection for too long.
   GiveUp,
@@ -42,16 +43,18 @@ define actor Proxy as
     // The route: who owns the remote actor, and whether we are connected to it.
     let int epoch = 0;
     let int incarnation = 0;
+    let bool journal = false;
     let bool up = false;
     let bool given_up = false;
-    // The call on the way. `state` is a state of `delivery`.
-    let bool busy = false;
+    // The call on the way. `state` is a state of `delivery`, or -1 without a call.
     let String token = "";
     let String body = "";
     let int id = 0;
-    let int state = 0;
+    let int state = -1;
     let int writes = 0;
     let int written_to = 0;
+    // All writes went to owners with a journal.
+    let bool kept = true;
     // Calls behind it, each as "token body ".
     let String queue = "";
     let int queued = 0;
@@ -64,7 +67,7 @@ define actor Proxy as
   receive(ActorMail<ProxyMail> mail): void using state.read, state.write {
     do match mail.value over
       on Call { token, body } -> { self.accept(token, body); }
-      on Up { epoch, incarnation } -> { self.connect(epoch, incarnation); }
+      on Up { epoch, incarnation, journal } -> { self.connect(epoch, incarnation, journal); }
       on Down -> { self.disconnect(); }
       on GiveUp -> { self.give_up(); }
       on Returned { id } -> { self.take_back(id); }
@@ -95,13 +98,14 @@ mtd (mut self: Proxy) accept(String token, String body): void {
   self.advance();
 }
 
-mtd (mut self: Proxy) connect(int epoch, int incarnation): void {
+mtd (mut self: Proxy) connect(int epoch, int incarnation, bool journal): void {
   val accepted = self.handle_state(critical-read |s| -> delivery.route_accepts(s.epoch, s.incarnation, epoch, incarnation));
   if !accepted do return; fi
   self.handle_state(critical-write |s| -> {
     s.state = delivery.after_loss(s.state);
     s.epoch = epoch;
     s.incarnation = incarnation;
+    s.journal = journal;
     s.up = true;
     s.given_up = false;
   });
@@ -118,7 +122,7 @@ mtd (mut self: Proxy) give_up(): void {
 }
 
 mtd (mut self: Proxy) take_back(int id): void {
-  val waiting = self.handle_state(critical-write |s| -> { s.up = false; return s.busy && s.id == id; });
+  val waiting = self.handle_state(critical-write |s| -> { s.up = false; return s.state >= 0 && s.id == id; });
   val next = self.handle_state(critical-read |s| -> delivery.after_return(s.state, s.writes));
   if !waiting || next < 0 do return; fi
   self.handle_state(critical-write |s| -> { s.state = next; s.writes = s.writes - 1; });
@@ -126,7 +130,7 @@ mtd (mut self: Proxy) take_back(int id): void {
 
 mtd (mut self: Proxy) answer(int id, Outcome outcome): void {
   val kind = match outcome over on Processed -> 2, on Refused -> 3, on Unknown -> 0 end;
-  val waiting = self.handle_state(critical-read |s| -> s.busy && s.id == id);
+  val waiting = self.handle_state(critical-read |s| -> s.state >= 0 && s.id == id);
   val next = self.handle_state(critical-read |s| -> delivery.after_answer(s.state, kind, s.writes));
   if !waiting || next < 0 do return; fi
   if next == 4 do self.finish(Outcome.Unknown); else self.finish(outcome); fi
@@ -135,7 +139,7 @@ mtd (mut self: Proxy) answer(int id, Outcome outcome): void {
 
 // The call on the way has its outcome.
 mtd (mut self: Proxy) finish(Outcome outcome): void {
-  val token = self.handle_state(critical-write |s| -> { s.busy = false; return s.token; });
+  val token = self.handle_state(critical-write |s| -> { s.state = -1; return s.token; });
   self.tell(token, outcome);
 }
 
@@ -148,12 +152,12 @@ mtd (mut self: Proxy) take_next(): bool {
   let String rest = "";
   for (let int i = 2; i < queued * 2; i++) { set rest <- rest + words.get(i) + " "; }
   self.handle_state(critical-write |s| -> {
-    s.busy = true;
     s.token = words.get(0);
     s.body = words.get(1);
     s.id = s.id + 1;
     s.state = 0;
     s.writes = 0;
+    s.kept = true;
     s.queue = rest;
     s.queued = queued - 1;
   });
@@ -163,20 +167,21 @@ mtd (mut self: Proxy) take_next(): bool {
 // Do what can be done now: write the call, settle it, or wait for news.
 mtd (mut self: Proxy) advance(): void {
   while true do
-    val busy = self.handle_state(critical-read |s| -> s.busy);
-    if !busy && !self.take_next() do return; fi
+    val idle = self.handle_state(critical-read |s| -> s.state < 0);
+    if idle && !self.take_next() do return; fi
     val state = self.handle_state(critical-read |s| -> s.state);
     val up = self.handle_state(critical-read |s| -> s.up);
     val given_up = self.handle_state(critical-read |s| -> s.given_up);
     val writes = self.handle_state(critical-read |s| -> s.writes);
     val same = self.handle_state(critical-read |s| -> s.written_to == s.incarnation);
+    val restored = self.handle_state(critical-read |s| -> s.kept && s.journal);
     // Waiting for its answer.
     if state == 1 do return; fi
     if given_up do
       if state == 0 do self.finish(Outcome.Refused { why: "unreachable" }); else self.finish(Outcome.Unknown); fi
     else
       if !up do return; fi
-      if writes < write_limit() && delivery.may_write(state, same, false) do
+      if writes < write_limit() && delivery.may_write(state, same, restored) do
         self.write();
         return;
       fi
@@ -190,6 +195,7 @@ mtd (mut self: Proxy) write(): void {
     s.state = 1;
     s.writes = s.writes + 1;
     s.written_to = s.incarnation;
+    s.kept = s.kept && s.journal;
     return s.name + " " + to_string(s.id) + " " + to_string(s.epoch) + " " + to_string(s.incarnation) + " " + s.body;
   });
   stdio.println("send " + line);
@@ -241,7 +247,9 @@ fnc number(String text): int {
 
 fnc news(Array<String> words): ProxyMail {
   val kind = words.get(0);
-  if kind eq "up" do return ProxyMail.Up { epoch: number(words.get(2)), incarnation: number(words.get(3)) }; fi
+  if kind eq "up" do return ProxyMail.Up {
+    epoch: number(words.get(2)), incarnation: number(words.get(3)), journal: words.get(4) eq "journal"
+  }; fi
   if kind eq "giveup" do return ProxyMail.GiveUp; fi
   if kind eq "returned" do return ProxyMail.Returned { id: number(words.get(2)) }; fi
   if kind eq "processed" do

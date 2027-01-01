@@ -43,8 +43,22 @@ The tests cover normal calls and their order, a lost answer, an owner killed aft
 ran a call, a paused owner, a replaced owner that still runs, an unreachable actor,
 wrong certificates and sender IDs, and random network faults
 (`ATTO_CHAOS_SECONDS`, 10 unless set). `.github/workflows/proxies.yml` runs them with
-pinned revisions of the compiler and the runtime. Not covered: separate machines,
-OCI containers and state that survives a restart.
+pinned revisions of the compiler and the runtime. Not covered here: separate machines
+and OCI containers.
+
+`tests/journal.rs` does the same for an actor whose state is in a journal, with five
+journal nodes. An owner is killed after a call was saved and before anyone hears of it,
+one is frozen, replaced and woken, one hands over, and the last test kills owners and
+connections at random. It needs the feature `journal` and these programs of
+[atto-eventlog.rs](https://github.com/atto-open-infra/atto-eventlog.rs):
+
+```bash
+ATTO_FRONT=programs/front/native-cli ATTO_LEDGER=programs/ledger/native-cli \
+ATTO_JOURNAL_NODE=atto-eventlog-net ATTO_JOURNAL_OWNER=atto-eventlog-owner \
+  cargo test --features journal --test journal -- --nocapture --test-threads 2
+```
+
+The variables need full paths.
 
 ## Atto fixture — `atto/theatre.atto`
 

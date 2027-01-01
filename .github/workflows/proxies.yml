@@ -12,7 +12,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +36,12 @@ jobs:
           ref: 819ecfd034316366a0fe907585e262686439d6fe
           path: common
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-open-infra/atto-eventlog.rs
+          ref: 000a49d19888b4caecf548cec2dcbc5f6192f933
+          path: eventlog
+          persist-credentials: false
       - name: Check that the delivery rules are the shared ones
         run: cmp common/stdlib/core/distributed/delivery.atto theatre/guests/delivery.atto
       - run: cargo build --locked --bin orescranelift
@@ -52,14 +58,29 @@ jobs:
           ln -s ~/.cargo/registry/src/*/protobuf-build-0.14.1/bin/protoc-osx-x86_64 "$RUNNER_TEMP/protoc/protoc"
           "$RUNNER_TEMP/protoc/protoc" --version
           echo "$RUNNER_TEMP/protoc" >> "$GITHUB_PATH"
+      - name: Install SQLite's headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy libsqlite3-dev
+      - name: Build the journal's programs
+        working-directory: eventlog
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/journal
+        run: |
+          set -eu
+          cargo build --locked --manifest-path net/Cargo.toml --bins
+          cargo build --locked --manifest-path integration/owner/Cargo.toml --bins
       - name: Test them in separate processes
         working-directory: theatre
         env:
           ATTO_FRONT: ${{ github.workspace }}/programs/front/native-cli
           ATTO_STAGE: ${{ github.workspace }}/programs/stage/native-cli
+          ATTO_LEDGER: ${{ github.workspace }}/programs/ledger/native-cli
+          ATTO_JOURNAL_NODE: ${{ github.workspace }}/journal/debug/atto-eventlog-net
+          ATTO_JOURNAL_OWNER: ${{ github.workspace }}/journal/debug/atto-eventlog-owner
           ATTO_CHAOS_SECONDS: 60
         run: |
           set -eu
-          rustfmt --check --edition 2021 src/remote.rs src/bin/*.rs tests/proxies.rs
-          cargo clippy --features proxies --lib --bins --test proxies -- -D warnings
+          rustfmt --check --edition 2021 src/remote.rs src/bin/*.rs tests/proxies.rs tests/journal.rs
+          cargo clippy --features proxies,journal --lib --bins --test proxies --test journal -- -D warnings
           cargo test --features proxies --test proxies -- --nocapture
+          cargo test --features journal --test journal -- --nocapture --test-threads 2
