@@ -1,0 +1,127 @@
+# Proxy actors
+
+A proxy actor is a local actor that stands in for an actor in another process or on
+another machine. Its callers send it ordinary messages and always get one outcome
+for each call:
+
+| Outcome | Meaning |
+|---|---|
+| `Processed { reply }` | The remote actor handled the call. |
+| `Refused { why }` | It did not run. |
+| `Unknown` | It was written to a connection, and may have run. |
+
+```text
+ process A                                          process B
+ front/main.atto            Rust          Rust      stage/main.atto
+ Caller <-> Proxy <-lines-> atto-proxy <--mTLS--> atto-stage <-lines-> Door <-> Counter
+```
+
+| Part | Decides |
+|---|---|
+| `delivery.atto` | The rules: when to resend, what a lost connection means, what runs |
+| `Proxy` | The caller's queue, call numbers, resending, outcomes |
+| `Door` | Whether a call is for this owner, and whether it ran already |
+| `Counter` | Nothing about processes. It is an ordinary actor. |
+| `atto-proxy`, `atto-stage` | Nothing about delivery. They move frames and report what happened. |
+| `Route::committed` | Who the owner is. The answer comes only from the committed Raft directory. |
+
+`delivery.atto` is a copy of `stdlib/core/distributed/delivery.atto` in
+atto-common-source (`std.distributed.delivery`). Change it there. CI compares them.
+
+## What it guarantees
+
+- One caller's calls to one remote actor run in order, one at a time.
+- A call runs at most once in one owner process, however often it is sent again.
+- A call is never sent again to a *new* owner if the last one may have run it. Its
+  outcome is then `Unknown`. A call that certainly did not run goes to the new owner.
+- An owner that has heard of a later epoch runs nothing more.
+- A peer can only use the sender IDs that its certificate allows.
+- Queues are bounded: 16 waiting calls for each proxy, 64 connections for each stage.
+
+## What it does not do
+
+- **Nothing is stored.** The actor and the numbers of its calls are in memory, so a
+  new owner starts from nothing. The journal of `std.distributed` is the place for that.
+- **An owner that is cut off from the cluster** does not hear of its successor. Callers
+  that still have the old route and can reach it are still served. Only a fence at the
+  storage stops that.
+- **No typed `request()`.** Generic proxies, and actors that await a reply, need more
+  from the compiler. The programs here have two fixed callers and one fixed actor.
+- **One connection and one thread for each proxy.** The proxy IPC design in atto-spec
+  asks for shared connections, so this does not suit thousands of proxies yet.
+- **Separate machines are not tested.** The tests use separate processes on one
+  machine, over TCP and mutual TLS.
+
+## Running it
+
+`atto-proxy DIRECTORY PROGRAM` and `atto-stage DIRECTORY PROGRAM` read `ca.der`,
+`cert.der`, `key.der` and `carrier.conf` from the directory.
+
+`carrier.conf` of `atto-proxy`. `patience_ms` is how long calls wait for a connection:
+
+```text
+answer_ms 2000
+patience_ms 5000
+proxy alice 1 3
+proxy bob 2 3
+```
+
+Each `proxy` line has the proxy's name, its sender ID and the remote actor's ID.
+
+`carrier.conf` of `atto-stage`. Each `peer` line has a certificate and the sender IDs
+that it may use. A connection without a call for `idle_ms` is closed, and the proxy
+opens a new one:
+
+```text
+listen 127.0.0.1:0
+actor 3
+idle_ms 30000
+peer front.der 1 2
+```
+
+| Program | Reads | Writes |
+|---|---|---|
+| `atto-proxy` | `route PROXY EPOCH INCARNATION ADDRESS NAME`, `ask CALLER TOKEN BODY` | `CALLER TOKEN processed TEXT`, `... refused WHY`, `... unknown` |
+| `atto-stage` | `owner EPOCH INCARNATION` | `listening ADDRESS` |
+
+The first `owner` line says what this process owns, and only then does it listen. A
+later one says who replaced it. Both carriers stop when their input ends. A body,
+token or answer is one word of printable ASCII, at most 1024 bytes.
+
+## Lines between a carrier and its program
+
+An ID numbers the calls of one proxy from 1. A session is the start time of the
+`atto-proxy` process in milliseconds, so that a later run can use the same numbers.
+If the clock goes back between two runs, the stage ignores the later one.
+
+To `front`:
+
+```text
+ask CALLER TOKEN BODY
+up PROXY EPOCH INCARNATION     connected to this owner
+down PROXY                     the connection broke; a written call may have run
+returned PROXY ID              the last write did not run; not connected now
+giveup PROXY                   no connection for too long
+processed PROXY ID TEXT
+refused PROXY ID WHY
+```
+
+From `front`: `send PROXY ID EPOCH INCARNATION BODY` and `said CALLER TOKEN OUTCOME`.
+
+To `stage`:
+
+```text
+owner EPOCH INCARNATION
+deliver SENDER SESSION EPOCH INCARNATION ID BODY
+```
+
+From `stage`:
+
+```text
+processed SENDER SESSION ID TEXT
+refused SENDER SESSION ID WHY
+returned SENDER SESSION ID EPOCH     not the owner for this epoch; it did not run
+```
+
+On the wire a call is a `Send` frame with schema `CALL`. Its answer is a `Send` frame
+back, with schema `ANSWER`, or `Stale` for `returned` (`src/remote.rs`).

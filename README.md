@@ -23,6 +23,14 @@ Placement must first satisfy residency, isolation, backend compatibility and res
 
 The language and compiler repositories remain authoritative for guest-language semantics. Proxy actors provide location-transparent communication; Theatre and Stage govern execution and placement; Ensemble provides group membership and routing; Director provides supervision. Reuse those contracts rather than introducing competing actor systems. Cluster components communicate through versioned interfaces and explicit capabilities. Local fast paths must preserve observable remote-path semantics.
 
+## Implemented: proxy actors
+
+A local Atto actor can stand in for an actor in another process: see
+[guests/README.md](guests/README.md). The delivery rules are
+`std.distributed.delivery`, compiled Atto actors apply them, and routes come only from
+the committed Raft directory. Tested with separate processes on one machine, not yet
+on separate machines.
+
 ## Design constraints
 
 - Do not replace existing Theatre or supervision semantics.

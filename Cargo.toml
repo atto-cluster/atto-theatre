@@ -6,18 +6,25 @@ publish = false
 
 [dependencies]
 atto-wire = { git = "https://github.com/atto-cluster/atto-wire.git", rev = "aab6ab0dd1571da40d1ad1b95183947416786fa3" }
-atto-transport = { git = "https://github.com/atto-cluster/atto-transport.git", rev = "42e4d1dc8ec2fb158a16178f4ca4337b7fbe5b34" }
+atto-transport = { git = "https://github.com/atto-cluster/atto-transport.git", rev = "779fab33adaf615fc039b0c84bc7a39c4509806a" }
 atto-replication = { git = "https://github.com/atto-cluster/atto-replication.git", rev = "ec02044100f6da0b6ce46be6728a614a1869d652" }
 atto-consensus = { git = "https://github.com/atto-cluster/atto-consensus.git", rev = "87e0ed5f019a05a2c6dd09ea799b6b4de74187b6" }
 atto-deploy = { git = "https://github.com/atto-cluster/atto-deploy.git", rev = "8b37f7862801acbd6c59b38b7a2319005ade116f" }
 atto-streams = { git = "https://github.com/atto-cluster/atto-streams.git", rev = "dd74f7ffd5b3206ce4c723a89416a273d6f80366" }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 rcgen = "0.13"
 tempfile = "3"
 time = "=0.3.44"
 
 [features]
 live = []
+# Needs the compiled programs of `guests/` in ATTO_FRONT and ATTO_STAGE.
+proxies = []
 
 [[test]]
 name = "recovery"
 required-features = ["live"]
+
+[[test]]
+name = "proxies"
+required-features = ["proxies"]

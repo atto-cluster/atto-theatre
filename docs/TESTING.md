@@ -28,6 +28,24 @@ carries a positive and a negative case:
 Seeded tests use a deterministic LCG so a failure is replayable from the
 same seed.
 
+## Proxy actors — `tests/proxies.rs`
+
+Compiled Atto actors in separate processes, over TCP and mutual TLS, with five Raft
+voters that decide who owns the remote actor. Build the two programs first
+(`guests/build.sh`), then:
+
+```bash
+ATTO_FRONT=programs/front/native-cli ATTO_STAGE=programs/stage/native-cli \
+  cargo test --features proxies --test proxies -- --nocapture
+```
+
+The tests cover normal calls and their order, a lost answer, an owner killed after it
+ran a call, a paused owner, a replaced owner that still runs, an unreachable actor,
+wrong certificates and sender IDs, and random network faults
+(`ATTO_CHAOS_SECONDS`, 10 unless set). `.github/workflows/proxies.yml` runs them with
+pinned revisions of the compiler and the runtime. Not covered: separate machines,
+OCI containers and state that survives a restart.
+
 ## Atto fixture — `atto/theatre.atto`
 
 The same rules expressed in Atto. Marked NOT_EXECUTED: the Atto backend
