@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-open-infra/atto-eventlog.rs
-          ref: 000a49d19888b4caecf548cec2dcbc5f6192f933
+          ref: fa7f27411e6042b09364642dafbcbb3b3ec63d47
           path: eventlog
           persist-credentials: false
       - name: Check that the delivery rules are the shared ones
