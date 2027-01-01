@@ -199,10 +199,18 @@ fn an_owner_hands_over_its_state() {
     let (mut first, _) = journal.place(1);
     let mut front = journal.world.patient_front("front", [1, 2], LONG);
     front.route("alice", &journal.route(&first, first.address));
-    // More than one snapshot.
-    for i in 1..=120 {
+    // More than one snapshot, of almost the largest total.
+    let start = 999_999_999_999_000u64;
+    let first_answer = front.call("alice", &format!("add:{start}"));
+    assert_eq!(first_answer, format!("processed total:{start}"));
+    for i in start + 1..=start + 120 {
         assert_eq!(front.call("alice", "add:1"), format!("processed total:{i}"));
     }
+    let total = start + 120;
+    let full = front.call("alice", "add:880");
+    assert_eq!(full, format!("processed full:{total}"));
+    let digits = front.call("alice", "add:1000000000000000");
+    assert_eq!(digits, format!("processed unreadable:{total}"));
     let long = format!("add:{}", "1".repeat(200));
     assert_eq!(front.call("alice", &long), "refused long");
     // A later epoch than any that the directory gives here.
@@ -210,7 +218,65 @@ fn an_owner_hands_over_its_state() {
     assert!(first.process.child.wait().unwrap().success());
     let (second, _) = journal.place(2);
     front.route("alice", &journal.route(&second, second.address));
-    assert_eq!(front.call("alice", "add:1"), "processed total:121");
+    let next = front.call("alice", "add:879");
+    assert_eq!(next, "processed total:999999999999999");
+}
+
+fn ledger() -> Process {
+    let mut command = Command::new(program("ATTO_LEDGER"));
+    command.args(["--carriers", "2", "--"]);
+    Process::spawn(command)
+}
+
+/// What the actors say to the journal's host, which is this test here.
+#[test]
+fn a_snapshot_that_cannot_be_read_is_ignored() {
+    let wait = Duration::from_secs(30);
+    for (saved, at) in [
+        ("50 v1:999999999999999", 50),
+        ("50 v1:0", 50),
+        ("50 v1:1999999999999998", 0),
+        ("50 v1:-5", 0),
+        ("50 v1:", 0),
+        ("50 v2:7", 0),
+    ] {
+        let mut ledger = ledger();
+        ledger.tell(&format!("restore counter {saved}"));
+        ledger.tell("page counter");
+        let line = ledger.lines.recv_timeout(wait).unwrap();
+        assert_eq!(line, format!("at counter {at}"), "{saved}");
+    }
+}
+
+/// An owner that lost the actor stays silent, whatever the journal still says.
+#[test]
+fn late_news_from_the_journal_opens_nothing() {
+    for news in [
+        "saved counter 1-5-1",
+        "repeated counter 1-5-1 total:3",
+        "conflict counter 1-5-1",
+        "ready counter",
+    ] {
+        let mut ledger = ledger();
+        let mut say = |lines: &[&str], answer: &str| {
+            lines.iter().for_each(|line| ledger.tell(line));
+            let line = ledger.lines.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(line, answer, "{news}");
+        };
+        say(
+            &["ready counter", "ask counter owner owner 1 11"],
+            "reply counter owner none",
+        );
+        say(
+            &["ask counter 1-5-1 deliver 1 11 add:3"],
+            "append counter 1-5-1 0 add:3 3 total:3",
+        );
+        say(&["lost counter"], "reply counter 1-5-1 none");
+        say(
+            &[news, "ask counter 1-5-2 deliver 1 11 add:1"],
+            "reply counter 1-5-2 none",
+        );
+    }
 }
 
 #[test]

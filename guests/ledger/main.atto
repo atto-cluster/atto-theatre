@@ -65,25 +65,35 @@ define actor Counter as
         self.handle_state(critical-write |s| -> { s.total = s.total + change; s.head = s.head + 1; s.recent = s.recent + 1; });
       }
       on Page -> { stdio.println("at counter " + to_string(self.handle_state(critical-read |s| -> s.head))); }
-      on Ready -> { self.handle_state(critical-write |s| -> { s.phase = open(); }); }
+      on Ready -> {
+        if phase == loading() do self.handle_state(critical-write |s| -> { s.phase = open(); }); fi
+        self.advance();
+      }
       on Handle { op, body } -> {
         if phase == closed() do reply(op, "none"); return; fi
         self.handle_state(critical-write |s| -> { s.queue = s.queue + op + " " + body + " "; s.queued = s.queued + 1; });
         self.advance();
       }
       on Saved { op } -> {
-        val expected = phase == saving() && self.handle_state(critical-read |s| -> s.op) eq op;
-        if !expected do self.close(); return; fi
-        self.apply(self.handle_state(critical-read |s| -> s.change));
-        self.answer(op, "processed " + self.handle_state(critical-read |s| -> s.reply));
+        if self.saves(op) do
+          self.apply(self.handle_state(critical-read |s| -> s.change));
+          self.answer(op, "processed " + self.handle_state(critical-read |s| -> s.reply));
+        else
+          self.close();
+        fi
       }
       // It ran before, here or under an earlier owner. Its change is in the total.
-      on Repeated { op, reply } -> { self.answer(op, "processed " + reply); }
-      on Conflict { op } -> { self.answer(op, "refused conflict"); }
+      on Repeated { op, reply } -> { if self.saves(op) do self.answer(op, "processed " + reply); else self.close(); fi }
+      on Conflict { op } -> { if self.saves(op) do self.answer(op, "refused conflict"); else self.close(); fi }
       on Lost -> { self.close(); }
     end
   }
 end
+
+// Whether the journal can have news of this call.
+mtd (self: Counter) saves(String op): bool {
+  return self.handle_state(critical-read |s| -> s.phase == saving() && s.op eq op);
+}
 
 mtd (mut self: Counter) apply(int change): void {
   if change == 0 do return; fi
@@ -123,12 +133,14 @@ mtd (mut self: Counter) save_next(int queued): void {
   val op = words.get(0);
   val body = words.get(1);
   val parts = body.split_literal(":");
-  val known = parts.size == 2 && parts.get(0) eq "add";
+  val known = parts.size == 2 && parts.get(0) eq "add" && readable(parts.get(1));
   let int by = 0;
   if known do set by <- number(parts.get(1)); fi
-  val change = by;
-  val total = self.handle_state(critical-read |s| -> s.total) + change;
-  val text = (known ? "total:" : "unreadable:") + to_string(total);
+  val before = self.handle_state(critical-read |s| -> s.total);
+  // A longer total could not be read back from a snapshot.
+  val full = before + by > 999999999999999;
+  val change = full ? 0 : by;
+  val text = (full ? "full:" : (known ? "total:" : "unreadable:")) + to_string(before + change);
   val head = self.handle_state(critical-read |s| -> s.head);
   self.handle_state(critical-write |s| -> {
     s.queue = rest;
@@ -205,7 +217,10 @@ mtd (mut self: Door) deliver(String op, int session, int epoch, int incarnation,
   fi
 }
 
-// Digits only, or zero.
+// Whether `number` gives what the text says.
+fnc readable(String text): bool { return text eq "0" || number(text) > 0; }
+
+// At most 15 digits and nothing else, or zero.
 fnc number(String text): int {
   val points = text.codepoints();
   let int total = 0;
@@ -262,9 +277,9 @@ define serial actor Desk receives String emits String as
       if from.get(0) eq "1" do set lost <- one.send(call).is_err(); else set lost <- two.send(call).is_err(); fi
     fi
     if words.get(0) eq "restore" do
-      // `at 0` says that the counter does not know the form. Then it gets all events.
+      // `at 0` says that the counter cannot read it. Then it gets all events.
       val saved = words.get(3).split_literal(":");
-      if saved.get(0) eq "v1" do
+      if saved.size == 2 && saved.get(0) eq "v1" && readable(saved.get(1)) && readable(words.get(2)) do
         set lost <- counter.send(CounterMail.Restore { count: number(words.get(2)), total: number(saved.get(1)) }).is_err();
       fi
     else

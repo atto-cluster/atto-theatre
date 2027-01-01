@@ -75,6 +75,9 @@ of it can save nothing, so it answers nothing and ends.
   it, and nobody asks for their answers.
 - **Without a journal, an owner that is cut off from the cluster** does not hear of its
   successor. Callers that still have the old route and can reach it are still served.
+- **`Counter` of `ledger` counts to 999999999999999.** It answers a call that would pass
+  that with `full:TOTAL` and changes nothing. It ignores a snapshot that it cannot read
+  and gets all events instead.
 - **Receipts are never deleted.** The journal keeps one for each call, also for calls
   that change nothing.
 - **No typed `request()`.** Generic proxies, and actors that await a reply, need more
