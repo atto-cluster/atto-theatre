@@ -1,0 +1,180 @@
+// Process B. `Counter` is the real actor. A `Door` stands in front of it for each
+// remote sender: it turns away what is late and repeats answers, so that the
+// counter handles each call at most once.
+// ../README.md describes the lines on stdin and stdout.
+import module delivery from "../delivery";
+
+define enum CounterMail { Handle { door: ActorRef<Door>, session: int, id: int, body: String } }
+
+define enum DoorMail {
+  // Its own reference, for the counter's answers.
+  Bind { me: ActorRef<Door> },
+  // This process owns the counter under this epoch and incarnation, or another
+  // process does.
+  Owner { epoch: int, incarnation: int },
+  Deliver { session: int, epoch: int, incarnation: int, id: int, body: String },
+  Handled { session: int, id: int, reply: String },
+}
+
+define enum Self { Unbound, Bound { me: ActorRef<Door> } }
+
+// It knows nothing about processes, proxies or repeated messages.
+define actor Counter as
+  state { let int total = 0; }
+
+  receive(ActorMail<CounterMail> mail): void using state.read, state.write {
+    do match mail.value over
+      on Handle { door, session, id, body } -> {
+        val words = body.split_literal(":");
+        val known = words.size == 2 && words.get(0) eq "add";
+        let int by = 0;
+        if known do set by <- number(words.get(1)); fi
+        val added = by;
+        val total = self.handle_state(critical-write |s| -> { s.total = s.total + added; return s.total; });
+        val reply = (known ? "total:" : "unreadable:") + to_string(total);
+        if door.send(DoorMail.Handled { session: session, id: id, reply: reply }).is_err() do
+          panic! new Error("the door's mailbox is full");
+        fi
+      }
+    end
+  }
+end
+
+define actor Door as
+  state {
+    let int sender = 0;
+    let ActorRef<Counter> counter;
+    let Self me = Self.Unbound;
+    // The first owner that this process hears of is itself.
+    let int epoch = 0;
+    let int incarnation = 0;
+    let bool closed = false;
+    // The last call that the door let in, and its answer.
+    let int session = 0;
+    let int last = 0;
+    let String request = "";
+    let bool answered = false;
+    let String reply = "";
+  }
+
+  init(int sender, ActorRef<Counter> counter): void using state.write {
+    self.handle_state(critical-write |s| -> { s.sender = sender; s.counter = counter; });
+  }
+
+  receive(ActorMail<DoorMail> mail): void using state.read, state.write {
+    do match mail.value over
+      on Bind { me } -> { self.handle_state(critical-write |s| -> { s.me = Self.Bound { me: me }; }); }
+      on Owner { epoch, incarnation } -> {
+        self.handle_state(critical-write |s| -> {
+          if s.epoch == 0 do
+            s.epoch = epoch;
+            s.incarnation = incarnation;
+          else
+            if epoch > s.epoch do s.closed = true; fi
+          fi
+        });
+      }
+      on Deliver as call -> { self.deliver(call.session, call.epoch, call.incarnation, call.id, call.body); }
+      on Handled { session, id, reply } -> {
+        val waited = self.handle_state(critical-write |s| -> {
+          // A later session can use the number of a call that still runs.
+          val fresh = s.session == session && s.last == id && !s.answered;
+          if fresh do s.answered = true; s.reply = reply; fi
+          return fresh;
+        });
+        if waited do self.say("processed", id, reply); fi
+      }
+    end
+  }
+end
+
+mtd (self: Door) say(String kind, int id, String text): void {
+  val sender = self.handle_state(critical-read |s| -> s.sender);
+  val session = self.handle_state(critical-read |s| -> s.session);
+  stdio.println(kind + " " + to_string(sender) + " " + to_string(session) + " " + to_string(id) + " " + text);
+}
+
+mtd (mut self: Door) deliver(int session, int epoch, int incarnation, int id, String body): void {
+  val heard = self.handle_state(critical-read |s| -> delivery.session(s.session, session));
+  // Nobody waits for an answer in an earlier session.
+  if heard == 2 do return; fi
+  if heard == 1 do
+    self.handle_state(critical-write |s| -> { s.session = session; s.last = 0; s.request = ""; s.answered = false; });
+  fi
+  val verdict = self.handle_state(critical-read |s| -> delivery.admit(
+    !s.closed && s.epoch == epoch && s.incarnation == incarnation, s.last, id, s.request eq body, s.answered));
+  if verdict == 0 do
+    self.handle_state(critical-write |s| -> { s.last = id; s.request = body; s.answered = false; });
+    val counter = self.handle_state(critical-read |s| -> s.counter);
+    val bound = self.handle_state(critical-read |s| -> s.me);
+    do match bound over
+      on Bound { me } -> {
+        if counter.send(CounterMail.Handle { door: me, session: session, id: id, body: body }).is_err() do
+          panic! new Error("the counter's mailbox is full");
+        fi
+      }
+      on Unbound -> { panic! new Error("a call came before the door's reference"); }
+    end
+  fi
+  if verdict == 1 do self.say("processed", id, self.handle_state(critical-read |s| -> s.reply)); fi
+  if verdict == 3 do self.say("refused", id, "conflict"); fi
+  if verdict == 4 do self.say("returned", id, to_string(epoch)); fi
+}
+
+// Digits only, or zero.
+fnc number(String text): int {
+  val points = text.codepoints();
+  let int total = 0;
+  if points.size > 15 do return 0; fi
+  for (let int i = 0; i < points.size; i++) {
+    val digit = points.get(i) - 48;
+    if digit < 0 || digit > 9 do return 0; fi
+    set total <- total * 10 + digit;
+  }
+  return total;
+}
+
+// Hands each line to the door that it names.
+define serial actor Desk receives String emits String as
+  state { let ActorRef<Door> one; let ActorRef<Door> two; }
+
+  init(ActorRef<Door> one, ActorRef<Door> two): void using state.write {
+    self.handle_state(critical-write |s| -> { s.one = one; s.two = two; });
+  }
+
+  susp receive(ActorMail<String> mail): void using state.read {
+    val one = self.handle_state(critical-read |s| -> s.one);
+    val two = self.handle_state(critical-read |s| -> s.two);
+    val words = mail.value.split_literal(" ");
+    let bool lost = false;
+    if words.get(0) eq "owner" do
+      val owner = DoorMail.Owner { epoch: number(words.get(1)), incarnation: number(words.get(2)) };
+      set lost <- one.send(owner).is_err();
+      if two.send(owner).is_err() do set lost <- true; fi
+    else
+      val call = DoorMail.Deliver {
+        session: number(words.get(2)), epoch: number(words.get(3)), incarnation: number(words.get(4)),
+        id: number(words.get(5)), body: words.get(6)
+      };
+      if words.get(1) eq "1" do set lost <- one.send(call).is_err(); else set lost <- two.send(call).is_err(); fi
+    fi
+    if lost do throw! new Error("a mailbox is full"); fi
+    await emit("");
+  }
+end
+
+pub susp fnc main(): int {
+  val counter = await spawn Counter();
+  val one = await spawn Door(1, counter);
+  val two = await spawn Door(2, counter);
+  one.send(DoorMail.Bind { me: one });
+  two.send(DoorMail.Bind { me: two });
+  val desk = spawn Desk(one, two) under workers;
+  val setup = stdio.in.stream() pipe desk pipe stdio.out;
+  if setup.is_err() do return 1; fi
+  val graph = (take! setup).unwrap();
+  val completion = await graph.get_done();
+  stop! desk;
+  await desk.get_done();
+  return completion.is_err() ? 3 : 0;
+}

@@ -1,0 +1,65 @@
+name: Proxy actors
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  proxies:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: theatre
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.cranelift
+          ref: a8dd8f4ca34e4bb384ae2307e4bba6639bd11408
+          path: compiler
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: f295bbca472e09c2a2603e0ccb408739abc315c8
+          path: runtime
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-common-source
+          ref: 819ecfd034316366a0fe907585e262686439d6fe
+          path: common
+          persist-credentials: false
+      - name: Check that the delivery rules are the shared ones
+        run: cmp common/stdlib/core/distributed/delivery.atto theatre/guests/delivery.atto
+      - run: cargo build --locked --bin orescranelift
+        working-directory: compiler
+      - name: Compile the actors to native programs
+        run: theatre/guests/build.sh compiler runtime programs
+      - name: Use the protoc that the Raft dependency bundles
+        if: runner.os == 'macOS'
+        working-directory: theatre
+        run: |
+          set -eu
+          cargo fetch
+          mkdir -p "$RUNNER_TEMP/protoc"
+          ln -s ~/.cargo/registry/src/*/protobuf-build-0.14.1/bin/protoc-osx-x86_64 "$RUNNER_TEMP/protoc/protoc"
+          "$RUNNER_TEMP/protoc/protoc" --version
+          echo "$RUNNER_TEMP/protoc" >> "$GITHUB_PATH"
+      - name: Test them in separate processes
+        working-directory: theatre
+        env:
+          ATTO_FRONT: ${{ github.workspace }}/programs/front/native-cli
+          ATTO_STAGE: ${{ github.workspace }}/programs/stage/native-cli
+          ATTO_CHAOS_SECONDS: 60
+        run: |
+          set -eu
+          rustfmt --check --edition 2021 src/remote.rs src/bin/*.rs tests/proxies.rs
+          cargo clippy --features proxies --lib --bins --test proxies -- -D warnings
+          cargo test --features proxies --test proxies -- --nocapture

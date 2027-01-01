@@ -4,6 +4,9 @@ use atto_replication::Directory;
 use atto_transport::proxy::{Failure, Identity, Proxy};
 use atto_wire::Kind;
 use std::net::SocketAddr;
+
+pub mod remote;
+
 pub struct Binding {
     actor: u64,
     proxy: Proxy,
