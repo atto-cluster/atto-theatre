@@ -157,10 +157,12 @@ impl Process {
         let program = std::env::var(program).expect(program);
         assert!(Path::new(&program).exists(), "{program}");
         let mut command = Command::new(carrier);
-        command
-            .args([dir, &program])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
+        command.args([dir, &program]);
+        Self::spawn(command)
+    }
+
+    fn spawn(mut command: Command) -> Self {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = command.spawn().unwrap();
         let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let (tx, lines) = channel();
@@ -327,6 +329,39 @@ fn local_actors_call_a_remote_one() {
     let tokens: Vec<_> = (0..12).map(|_| front.ask("alice", "add:1")).collect();
     for (i, token) in tokens.iter().enumerate() {
         assert_eq!(front.outcome(token), format!("processed total:{}", 16 + i));
+    }
+}
+
+#[test]
+fn a_burst_of_calls_gets_an_outcome_each() {
+    let mut world = World::new();
+    let (_stage, mut front) = world.usual();
+    let tokens: Vec<_> = (0..3000).map(|_| front.ask("alice", "add:1")).collect();
+    let outcomes: Vec<_> = tokens.iter().map(|t| front.outcome(t)).collect();
+    let full = outcomes.iter().filter(|o| *o == "refused full").count();
+    let ran = outcomes.iter().filter(|o| o.starts_with("processed "));
+    assert_eq!(ran.count() + full, 3000);
+    let total = format!("processed total:{}", 3000 - full);
+    assert_eq!(front.call("bob", "add:0"), total);
+}
+
+/// The start time of a front is its session. The next one numbers from 1 again.
+#[test]
+fn a_call_gets_no_answer_that_belongs_to_an_earlier_session() {
+    let program = std::env::var("ATTO_STAGE").expect("ATTO_STAGE");
+    let mut command = Command::new(program);
+    command.args(["--carriers", "2", "--"]);
+    let mut stage = Process::spawn(command);
+    let calls: String = (1..=30)
+        .map(|s| format!("deliver 1 {s} 1 1 1 add:1\n"))
+        .collect();
+    stage.tell(&format!("owner 1 1\n{}", calls.trim_end()));
+    loop {
+        let line = stage.lines.recv_timeout(Duration::from_secs(60)).unwrap();
+        if let Some(reply) = line.strip_prefix("processed 1 30 1 ") {
+            assert_eq!(reply, "total:30");
+            break;
+        }
     }
 }
 
