@@ -43,8 +43,12 @@ The tests cover normal calls and their order, a lost answer, an owner killed aft
 ran a call, a paused owner, a replaced owner that still runs, an unreachable actor,
 wrong certificates and sender IDs, and random network faults
 (`ATTO_CHAOS_SECONDS`, 10 unless set). `.github/workflows/proxies.yml` runs them with
-pinned revisions of the compiler and the runtime. Not covered here: separate machines
-and OCI containers.
+pinned revisions of the compiler and the runtime. Not covered here: OCI containers.
+
+`tests/machines.rs` puts the callers, each owner and each journal node on a host of its
+own, and pulls their cables. Nobody is told when that happens, unlike when a connection
+is closed. It needs root on Linux. `.github/workflows/machines.yml` runs it, with two
+deliberately broken versions that it must catch.
 
 `tests/journal.rs` does the same for an actor whose state is in a journal, with five
 journal nodes. An owner is killed after a call was saved and before anyone hears of it,

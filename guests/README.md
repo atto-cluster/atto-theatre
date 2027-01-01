@@ -81,8 +81,8 @@ of it can save nothing, so it answers nothing and ends.
   from the compiler. The programs here have two fixed callers and one fixed actor.
 - **One connection and one thread for each proxy.** The proxy IPC design in atto-spec
   asks for shared connections, so this does not suit thousands of proxies yet.
-- **Separate machines are not tested.** The tests use separate processes on one
-  machine, over TCP and mutual TLS.
+- **Physically separate computers are not tested.** `tests/machines.rs` gives each host
+  its own network and cable, but all of them run on one Linux computer.
 
 ## Running it
 
