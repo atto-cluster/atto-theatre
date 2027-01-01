@@ -28,12 +28,39 @@ for each call:
 `delivery.atto` is a copy of `stdlib/core/distributed/delivery.atto` in
 atto-common-source (`std.distributed.delivery`). Change it there. CI compares them.
 
+## Two kinds of remote actor
+
+| Program of `atto-stage` | State | After the owner dies, a call that may have run |
+|---|---|---|
+| `stage/main.atto` | In memory. The next owner starts from nothing. | is `Unknown` |
+| `ledger/main.atto` | In the journal of [atto-eventlog.rs](https://github.com/atto-open-infra/atto-eventlog.rs). The next owner goes on. | goes to the next owner, which answers it from the journal or runs it |
+
+```text
+ atto-stage <-lines-> atto-eventlog-owner <-lines-> Door -> Counter   (ledger/main.atto)
+                             |
+                       five journal nodes
+```
+
+The journal saves a change, the answer and the ID of the call in one step. The ID is
+the sender, the session and the number. So a call that comes again gets its first
+answer, from any owner.
+
+A route says `journal` or `memory`. A proxy sends a doubtful call to a new owner only
+if every earlier write of it also went to an owner with a journal. Say `journal` only
+if all owners use the same stream: nothing checks it, and a call could run twice.
+
+Two numbers guard the actor. The epoch of the directory decides where calls go. The
+epoch of the journal decides who can save. An owner that was replaced without hearing
+of it can save nothing, so it answers nothing and ends.
+
 ## What it guarantees
 
 - One caller's calls to one remote actor run in order, one at a time.
 - A call runs at most once in one owner process, however often it is sent again.
-- A call is never sent again to a *new* owner if the last one may have run it. Its
-  outcome is then `Unknown`. A call that certainly did not run goes to the new owner.
+- Without a journal, a call is never sent again to a *new* owner if the last one may
+  have run it. Its outcome is then `Unknown`. A call that certainly did not run goes to
+  the new owner.
+- With a journal, a call runs at most once among all owners.
 - An owner that has heard of a later epoch runs nothing more.
 - A peer can only use the sender IDs that its certificate allows.
 - Queues are bounded: 16 waiting calls for each proxy, 64 connections for each stage.
@@ -44,11 +71,15 @@ atto-common-source (`std.distributed.delivery`). Change it there. CI compares th
 
 ## What it does not do
 
-- **Nothing is stored.** The actor and the numbers of its calls are in memory, so a
-  new owner starts from nothing. The journal of `std.distributed` is the place for that.
-- **An owner that is cut off from the cluster** does not hear of its successor. Callers
-  that still have the old route and can reach it are still served. Only a fence at the
-  storage stops that.
+- **No storage for callers and proxies.** If process A ends, its open calls are lost to
+  it, and nobody asks for their answers.
+- **Without a journal, an owner that is cut off from the cluster** does not hear of its
+  successor. Callers that still have the old route and can reach it are still served.
+- **`Counter` of `ledger` counts to 999999999999999.** It answers a call that would pass
+  that with `full:TOTAL` and changes nothing. It ignores a snapshot that it cannot read
+  and gets all events instead.
+- **Receipts are never deleted.** The journal keeps one for each call, also for calls
+  that change nothing.
 - **No typed `request()`.** Generic proxies, and actors that await a reply, need more
   from the compiler. The programs here have two fixed callers and one fixed actor.
 - **One connection and one thread for each proxy.** The proxy IPC design in atto-spec
@@ -83,13 +114,25 @@ idle_ms 30000
 peer front.der 1 2
 ```
 
+With a journal, add the line `journal STREAM`, and make PROGRAM the journal's host:
+
+```text
+atto-stage DIRECTORY atto-eventlog-owner JOURNAL_DIRECTORY ledger/native-cli
+```
+
+`STREAM` is the name in its `owner.conf`, and the same as in `ledger/main.atto`:
+`counter`. That host accepts lines of at most 128 bytes, so a call with a long body is
+refused as `long`. A new owner waits until the last one hands over, or is silent for
+one lease of the journal.
+
 | Program | Reads | Writes |
 |---|---|---|
-| `atto-proxy` | `route PROXY EPOCH INCARNATION ADDRESS NAME`, `ask CALLER TOKEN BODY` | `CALLER TOKEN processed TEXT`, `... refused WHY`, `... unknown` |
+| `atto-proxy` | `route PROXY EPOCH INCARNATION ADDRESS NAME MEMORY`, `ask CALLER TOKEN BODY` | `CALLER TOKEN processed TEXT`, `... refused WHY`, `... unknown` |
 | `atto-stage` | `owner EPOCH INCARNATION` | `listening ADDRESS` |
 
-The first `owner` line says what this process owns, and only then does it listen. A
-later one says who replaced it. Both carriers stop when their input ends. A body,
+`MEMORY` is `memory` or `journal`. The first `owner` line says what this process owns,
+and only then does it listen. A later one says who replaced it: with a journal, the
+process then hands over and ends. Both carriers stop when their input ends. A body,
 token or answer is one word of printable ASCII, at most 1024 bytes.
 
 ## Lines between a carrier and its program
@@ -103,7 +146,7 @@ To `front`:
 
 ```text
 ask CALLER TOKEN BODY
-up PROXY EPOCH INCARNATION     connected to this owner
+up PROXY EPOCH INCARNATION MEMORY     connected to this owner
 down PROXY                     the connection broke; a written call may have run
 returned PROXY ID              the last write did not run; not connected now
 giveup PROXY                   no connection for too long
@@ -127,6 +170,17 @@ processed SENDER SESSION ID TEXT
 refused SENDER SESSION ID WHY
 returned SENDER SESSION ID EPOCH     not the owner for this epoch; it did not run
 ```
+
+`ledger` gets these lines through `atto-eventlog-owner`, which adds `ask` and removes
+`reply`. Its README describes the lines about events. `CALL` is `SENDER-SESSION-ID`:
+
+```text
+ask counter CALL deliver EPOCH INCARNATION BODY
+ask counter owner owner EPOCH INCARNATION
+```
+
+It answers each once: `reply counter CALL processed TEXT`, `... refused WHY`,
+`... returned EPOCH`, or `... none` if the proxy must hear nothing.
 
 On the wire a call is a `Send` frame with schema `CALL`. Its answer is a `Send` frame
 back, with schema `ANSWER`, or `Stale` for `returned` (`src/remote.rs`).

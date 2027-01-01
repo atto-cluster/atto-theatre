@@ -30,6 +30,10 @@ pub struct Route {
     pub address: SocketAddr,
     /// The name in the owner's certificate.
     pub name: String,
+    /// The owner keeps its calls and answers in a journal that every later owner reads.
+    /// A call that may have run can then go to the next owner, which knows. Say so only
+    /// if it is true: otherwise a call can run twice.
+    pub journal: bool,
 }
 
 impl Route {
@@ -48,6 +52,7 @@ impl Route {
             incarnation,
             address,
             name: name.into(),
+            journal: false,
         })
     }
 }
@@ -59,15 +64,28 @@ impl fmt::Display for Route {
             incarnation,
             address,
             name,
+            ..
         } = self;
-        write!(f, "{epoch} {incarnation} {address} {name}")
+        write!(
+            f,
+            "{epoch} {incarnation} {address} {name} {}",
+            self.memory()
+        )
+    }
+}
+
+impl Route {
+    /// Where the owner keeps its calls.
+    pub fn memory(&self) -> &'static str {
+        ["memory", "journal"][usize::from(self.journal)]
     }
 }
 
 impl FromStr for Route {
     type Err = ();
     fn from_str(text: &str) -> Result<Self, ()> {
-        let [epoch, incarnation, address, name] = text.split(' ').collect::<Vec<_>>()[..] else {
+        let [epoch, incarnation, address, name, memory] = text.split(' ').collect::<Vec<_>>()[..]
+        else {
             return Err(());
         };
         let route = Self {
@@ -75,8 +93,9 @@ impl FromStr for Route {
             incarnation: number(incarnation).ok_or(())?,
             address: address.parse().map_err(|_| ())?,
             name: Some(name).filter(|n| word(n)).ok_or(())?.into(),
+            journal: memory == "journal",
         };
-        Ok(route)
+        (route.memory() == memory).then_some(route).ok_or(())
     }
 }
 
@@ -122,7 +141,7 @@ pub fn returns(call: &Frame, frame: &Frame) -> bool {
 }
 
 /// The compiled Atto program whose actors this process serves.
-pub struct Program(Mutex<ChildStdin>);
+pub struct Program(Mutex<Option<ChildStdin>>);
 
 impl Program {
     pub fn start(command: &[String]) -> (Self, Child, ChildStdout) {
@@ -134,15 +153,22 @@ impl Program {
             .spawn();
         let mut child = child.unwrap_or_else(|e| stop(&format!("{program}: {e}")));
         let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
-        (Self(Mutex::new(input)), child, output)
+        (Self(Mutex::new(Some(input))), child, output)
     }
 
     /// Without its actors this process has no use, so it ends when they do.
     pub fn tell(&self, line: fmt::Arguments) {
         let line = format!("{line}\n");
-        if self.0.lock().unwrap().write_all(line.as_bytes()).is_err() {
-            stop("the program no longer reads");
+        if let Some(input) = self.0.lock().unwrap().as_mut() {
+            if input.write_all(line.as_bytes()).is_err() {
+                stop("the program no longer reads");
+            }
         }
+    }
+
+    /// End its input. It answers what it has, and ends. Later lines go nowhere.
+    pub fn finish(&self) {
+        self.0.lock().unwrap().take();
     }
 }
 
