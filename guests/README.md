@@ -37,6 +37,10 @@ atto-common-source (`std.distributed.delivery`). Change it there. CI compares th
 - An owner that has heard of a later epoch runs nothing more.
 - A peer can only use the sender IDs that its certificate allows.
 - Queues are bounded: 16 waiting calls for each proxy, 64 connections for each stage.
+  More calls are refused as `full`.
+- If an actor fails, the runtime keeps its state but drops its mailbox, so no number is
+  used twice, but some calls may never get an outcome. The limits above prevent the one
+  known cause, a full mailbox. After the fourth failure in a short time the process ends.
 
 ## What it does not do
 
@@ -92,7 +96,8 @@ token or answer is one word of printable ASCII, at most 1024 bytes.
 
 An ID numbers the calls of one proxy from 1. A session is the start time of the
 `atto-proxy` process in milliseconds, so that a later run can use the same numbers.
-If the clock goes back between two runs, the stage ignores the later one.
+If the clock goes back between two runs, the stage ignores the later one, and its calls
+become `Unknown`.
 
 To `front`:
 

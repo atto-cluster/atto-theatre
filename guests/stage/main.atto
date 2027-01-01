@@ -4,7 +4,7 @@
 // ../README.md describes the lines on stdin and stdout.
 import module delivery from "../delivery";
 
-define enum CounterMail { Handle { door: ActorRef<Door>, id: int, body: String } }
+define enum CounterMail { Handle { door: ActorRef<Door>, session: int, id: int, body: String } }
 
 define enum DoorMail {
   // Its own reference, for the counter's answers.
@@ -13,7 +13,7 @@ define enum DoorMail {
   // process does.
   Owner { epoch: int, incarnation: int },
   Deliver { session: int, epoch: int, incarnation: int, id: int, body: String },
-  Handled { id: int, reply: String },
+  Handled { session: int, id: int, reply: String },
 }
 
 define enum Self { Unbound, Bound { me: ActorRef<Door> } }
@@ -24,7 +24,7 @@ define actor Counter as
 
   receive(ActorMail<CounterMail> mail): void using state.read, state.write {
     do match mail.value over
-      on Handle { door, id, body } -> {
+      on Handle { door, session, id, body } -> {
         val words = body.split_literal(":");
         val known = words.size == 2 && words.get(0) eq "add";
         let int by = 0;
@@ -32,7 +32,7 @@ define actor Counter as
         val added = by;
         val total = self.handle_state(critical-write |s| -> { s.total = s.total + added; return s.total; });
         val reply = (known ? "total:" : "unreadable:") + to_string(total);
-        if door.send(DoorMail.Handled { id: id, reply: reply }).is_err() do
+        if door.send(DoorMail.Handled { session: session, id: id, reply: reply }).is_err() do
           panic! new Error("the door's mailbox is full");
         fi
       }
@@ -75,9 +75,10 @@ define actor Door as
         });
       }
       on Deliver as call -> { self.deliver(call.session, call.epoch, call.incarnation, call.id, call.body); }
-      on Handled { id, reply } -> {
+      on Handled { session, id, reply } -> {
         val waited = self.handle_state(critical-write |s| -> {
-          val fresh = s.last == id && !s.answered;
+          // A later session can use the number of a call that still runs.
+          val fresh = s.session == session && s.last == id && !s.answered;
           if fresh do s.answered = true; s.reply = reply; fi
           return fresh;
         });
@@ -108,7 +109,7 @@ mtd (mut self: Door) deliver(int session, int epoch, int incarnation, int id, St
     val bound = self.handle_state(critical-read |s| -> s.me);
     do match bound over
       on Bound { me } -> {
-        if counter.send(CounterMail.Handle { door: me, id: id, body: body }).is_err() do
+        if counter.send(CounterMail.Handle { door: me, session: session, id: id, body: body }).is_err() do
           panic! new Error("the counter's mailbox is full");
         fi
       }

@@ -17,6 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Session = StreamOwned<ClientConnection, TcpStream>;
 
+/// Calls of one caller that the program may have at once. Its mailboxes hold many
+/// more, and an actor whose message does not fit would fail.
+const WAITING: usize = 64;
+
 /// How often an idle connection is checked, and the shortest pause between tries.
 const TICK: Duration = Duration::from_millis(20);
 
@@ -59,7 +63,7 @@ fn main() {
     let (program, mut child, output) = Program::start(command);
     let program = Arc::new(program);
     // Later than that of any earlier run, unless the clock went back. Then the
-    // receiver does not listen, and callers hear that nobody can be reached.
+    // receiver does not listen, and callers get `unknown`.
     let session = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -98,9 +102,15 @@ fn main() {
         .iter()
         .map(|(n, (tx, _))| (n.clone(), tx.clone()))
         .collect();
+    let asked: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+    let answered = asked.clone();
     thread::spawn(move || {
         for line in lines(BufReader::new(output)) {
             if let Some(said) = line.strip_prefix("said ") {
+                let caller = said.split(' ').next().unwrap();
+                if let Some(waiting) = answered.lock().unwrap().get_mut(caller) {
+                    *waiting = waiting.saturating_sub(1);
+                }
                 print(format_args!("{said}"));
             } else if !send(&line, &writers) {
                 stop(&format!("the program said {line}"));
@@ -116,7 +126,20 @@ fn main() {
         let known = words.get(1).and_then(|name| links.get(*name));
         match (&words[..], known) {
             (["ask", name, rest], Some(_)) if ask(rest) => {
-                program.tell(format_args!("ask {name} {rest}"))
+                let full = {
+                    let mut asked = asked.lock().unwrap();
+                    let waiting = asked.entry(name.to_string()).or_insert(0);
+                    let full = *waiting == WAITING;
+                    *waiting += usize::from(!full);
+                    full
+                };
+                match full {
+                    true => {
+                        let token = rest.split(' ').next().unwrap();
+                        print(format_args!("{name} {token} refused full"))
+                    }
+                    false => program.tell(format_args!("ask {name} {rest}")),
+                }
             }
             (["route", name, route], Some((tx, open))) if route.parse::<Route>().is_ok() => {
                 let route: Route = route.parse().unwrap();
