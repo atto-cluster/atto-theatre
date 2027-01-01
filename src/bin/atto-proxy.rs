@@ -234,9 +234,14 @@ impl Link {
                         if io.is_some() {
                             told = false;
                             trouble = trouble.filter(|_| turned_away);
-                            let (epoch, incarnation) = (route.epoch, route.incarnation);
-                            self.program
-                                .tell(format_args!("up {} {epoch} {incarnation}", self.name));
+                            let Route {
+                                epoch, incarnation, ..
+                            } = route;
+                            self.program.tell(format_args!(
+                                "up {} {epoch} {incarnation} {}",
+                                self.name,
+                                route.memory()
+                            ));
                         } else {
                             pause = self.longer(pause);
                             next_try = Instant::now() + pause;

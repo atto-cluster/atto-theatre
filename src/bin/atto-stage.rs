@@ -10,13 +10,16 @@ use std::io::{self, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 /// Open connections, including those that have not shown who they are yet.
 const CONNECTIONS: usize = 64;
+
+/// The longest line that `atto-eventlog-owner` accepts.
+const MAX_LINE: usize = 128;
 
 /// The connection that waits for the answer to a sender's call.
 struct Waiter {
@@ -34,6 +37,9 @@ struct Stage {
     /// How long a connection may go without a call, and a call without an answer.
     idle: Duration,
     program: Program,
+    /// The stream of the actor, if PROGRAM is `atto-eventlog-owner` with the actor's
+    /// program. That process reads `STREAM ID WORDS...` and answers each line once.
+    journal: Option<String>,
     waiting: Mutex<HashMap<u64, Waiter>>,
     connections: AtomicUsize,
 }
@@ -67,13 +73,35 @@ fn main() {
         senders,
         idle: Duration::from_millis(idle),
         program,
+        journal: (!config.lines("journal").is_empty()).then(|| one("journal")),
         waiting: Mutex::default(),
         connections: AtomicUsize::new(0),
     });
     let reader = stage.clone();
+    let (opened, open) = channel();
+    if stage.journal.is_none() {
+        opened.send(()).unwrap();
+    }
     thread::spawn(move || {
         for line in lines(BufReader::new(output)).filter(|l| !l.is_empty()) {
-            if reader.answer(&line).is_none() {
+            let Some(stream) = &reader.journal else {
+                if reader.answer(&line).is_none() {
+                    stop(&format!("the program said {line}"));
+                }
+                continue;
+            };
+            let words: Vec<&str> = line.splitn(4, ' ').collect();
+            let understood = match words[..] {
+                ["open", name, _] if name == stream => opened.send(()).ok(),
+                ["waiting" | "restored", ..] => Some(()),
+                // No answer. The proxy asks again.
+                [name, _, "none" | "busy"] if name == stream => Some(()),
+                [name, call, kind, text] if name == stream => {
+                    reader.answer(&format!("{kind} {} {text}", call.replace('-', " ")))
+                }
+                _ => None,
+            };
+            if understood.is_none() {
                 stop(&format!("the program said {line}"));
             }
         }
@@ -88,9 +116,22 @@ fn main() {
             print(format_args!("unreadable {line}"));
             continue;
         };
-        stage
-            .program
-            .tell(format_args!("owner {epoch} {incarnation}"));
+        if !listening {
+            // In a journal: now it has every event, and the last owner can add no more.
+            let _ = open.recv();
+        }
+        match &stage.journal {
+            Some(stream) => stage
+                .program
+                .tell(format_args!("{stream} owner owner {epoch} {incarnation}")),
+            None => stage
+                .program
+                .tell(format_args!("owner {epoch} {incarnation}")),
+        }
+        if listening && stage.journal.is_some() {
+            // Hand over. Otherwise the next owner waits until this one is silent.
+            stage.program.finish();
+        }
         if !listening {
             // Not earlier: a call must never come before the epoch that it is
             // checked against.
@@ -142,9 +183,21 @@ impl Stage {
                 correlation,
                 ..
             } = call;
-            self.program.tell(format_args!(
-                "deliver {sender} {session} {epoch} {incarnation} {correlation} {body}"
-            ));
+            match &self.journal {
+                None => self.program.tell(format_args!(
+                    "deliver {sender} {session} {epoch} {incarnation} {correlation} {body}"
+                )),
+                Some(stream) => {
+                    let id = format!("{sender}-{session}-{correlation}");
+                    let line = format!("{stream} {id} deliver {epoch} {incarnation} {body}");
+                    if line.len() <= MAX_LINE {
+                        self.program.tell(format_args!("{line}"));
+                    } else {
+                        // Nobody runs it, whatever the epoch is.
+                        self.answer(&format!("refused {sender} {session} {correlation} long"))?;
+                    }
+                }
+            }
             let mut bytes = vec![];
             answer
                 .recv_timeout(self.idle)

@@ -1,0 +1,290 @@
+// Process B with a memory. `Counter` keeps its state as events in a journal, so the
+// next owner goes on where this one stopped. The journal also keeps the answer to
+// each call, under the sender, session and number of the call. A call that comes again
+// gets that answer, also from the next owner.
+// ../README.md describes the lines on stdin and stdout.
+import module delivery from "../delivery";
+
+define enum CounterMail {
+  // From the journal.
+  Restore { count: int, total: int },
+  Event { change: int },
+  Page,
+  Ready,
+  Saved { op: String },
+  Repeated { op: String, reply: String },
+  Conflict { op: String },
+  // Another process owns the counter, or something impossible happened.
+  Lost,
+  // From a door.
+  Handle { op: String, body: String },
+}
+
+define enum DoorMail {
+  // This process owns the counter under this epoch and incarnation, or another
+  // process does. The door answers the line `op`, if there is one.
+  Owner { op: String, epoch: int, incarnation: int },
+  Deliver { op: String, session: int, epoch: int, incarnation: int, id: int, body: String },
+}
+
+// What the counter does now.
+fnc loading(): int { return 0; }
+fnc open(): int { return 1; }
+// Waiting for the journal. Nobody has seen this change yet.
+fnc saving(): int { return 2; }
+// It stays closed. The next owner starts from the journal.
+fnc closed(): int { return 3; }
+
+// Each call that the journal host passes on needs one answer. `none` is for a call
+// that the proxy must hear nothing about.
+fnc reply(String op, String words): void { stdio.println("reply counter " + op + " " + words); }
+
+define actor Counter as
+  state {
+    let int total = 0;
+    // Events so far, and those since the last snapshot.
+    let int head = 0;
+    let int recent = 0;
+    let int phase = 0;
+    // The call that is being saved, and what it does.
+    let String op = "";
+    let int change = 0;
+    let String reply = "";
+    // Calls behind the one that is being saved, each as "op body ".
+    let String queue = "";
+    let int queued = 0;
+  }
+
+  receive(ActorMail<CounterMail> mail): void using state.read, state.write {
+    val phase = self.handle_state(critical-read |s| -> s.phase);
+    do match mail.value over
+      on Restore { count, total } -> {
+        self.handle_state(critical-write |s| -> { s.total = total; s.head = count; });
+      }
+      on Event { change } -> {
+        self.handle_state(critical-write |s| -> { s.total = s.total + change; s.head = s.head + 1; s.recent = s.recent + 1; });
+      }
+      on Page -> { stdio.println("at counter " + to_string(self.handle_state(critical-read |s| -> s.head))); }
+      on Ready -> { self.handle_state(critical-write |s| -> { s.phase = open(); }); }
+      on Handle { op, body } -> {
+        if phase == closed() do reply(op, "none"); return; fi
+        self.handle_state(critical-write |s| -> { s.queue = s.queue + op + " " + body + " "; s.queued = s.queued + 1; });
+        self.advance();
+      }
+      on Saved { op } -> {
+        val expected = phase == saving() && self.handle_state(critical-read |s| -> s.op) eq op;
+        if !expected do self.close(); return; fi
+        self.apply(self.handle_state(critical-read |s| -> s.change));
+        self.answer(op, "processed " + self.handle_state(critical-read |s| -> s.reply));
+      }
+      // It ran before, here or under an earlier owner. Its change is in the total.
+      on Repeated { op, reply } -> { self.answer(op, "processed " + reply); }
+      on Conflict { op } -> { self.answer(op, "refused conflict"); }
+      on Lost -> { self.close(); }
+    end
+  }
+end
+
+mtd (mut self: Counter) apply(int change): void {
+  if change == 0 do return; fi
+  val snapshot = self.handle_state(critical-write |s| -> {
+    s.total = s.total + change;
+    s.head = s.head + 1;
+    s.recent = s.recent + 1;
+    val due = s.recent >= 50;
+    if due do s.recent = 0; fi
+    return due;
+  });
+  if snapshot do
+    val head = self.handle_state(critical-read |s| -> s.head);
+    val total = self.handle_state(critical-read |s| -> s.total);
+    stdio.println("snapshot counter " + to_string(head) + " v1:" + to_string(total));
+  fi
+}
+
+// The call that was being saved has its answer.
+mtd (mut self: Counter) answer(String op, String words): void {
+  self.handle_state(critical-write |s| -> { s.phase = open(); });
+  reply(op, words);
+  self.advance();
+}
+
+// Save the next call, if there is one and nothing is being saved.
+mtd (mut self: Counter) advance(): void {
+  val phase = self.handle_state(critical-read |s| -> s.phase);
+  val queued = self.handle_state(critical-read |s| -> s.queued);
+  if phase == open() && queued > 0 do self.save_next(queued); fi
+}
+
+mtd (mut self: Counter) save_next(int queued): void {
+  val words = self.handle_state(critical-read |s| -> s.queue).split_literal(" ");
+  let String rest = "";
+  for (let int i = 2; i < queued * 2; i++) { set rest <- rest + words.get(i) + " "; }
+  val op = words.get(0);
+  val body = words.get(1);
+  val parts = body.split_literal(":");
+  val known = parts.size == 2 && parts.get(0) eq "add";
+  let int by = 0;
+  if known do set by <- number(parts.get(1)); fi
+  val change = by;
+  val total = self.handle_state(critical-read |s| -> s.total) + change;
+  val text = (known ? "total:" : "unreadable:") + to_string(total);
+  val head = self.handle_state(critical-read |s| -> s.head);
+  self.handle_state(critical-write |s| -> {
+    s.queue = rest;
+    s.queued = queued - 1;
+    s.phase = saving();
+    s.op = op;
+    s.change = change;
+    s.reply = text;
+  });
+  stdio.println("append counter " + op + " " + to_string(head) + " " + body + " "
+    + (change == 0 ? "-" : to_string(change)) + " " + text);
+}
+
+// Stop for good, without a word about the open calls: they may be saved or not. The
+// next owner answers them from the journal.
+mtd (mut self: Counter) close(): void {
+  val phase = self.handle_state(critical-read |s| -> s.phase);
+  val queued = self.handle_state(critical-read |s| -> s.queued);
+  val words = self.handle_state(critical-read |s| -> s.queue).split_literal(" ");
+  self.handle_state(critical-write |s| -> { s.phase = closed(); s.queue = ""; s.queued = 0; });
+  if phase == saving() do reply(self.handle_state(critical-read |s| -> s.op), "none"); fi
+  for (let int i = 0; i < queued; i++) { reply(words.get(i * 2), "none"); }
+}
+
+// Stands before the counter for one remote sender and turns away what is late. It
+// forgets with its process, and that is safe: the journal remembers every call.
+define actor Door as
+  state {
+    let ActorRef<Counter> counter;
+    // The first owner that this process hears of is itself.
+    let int epoch = 0;
+    let int incarnation = 0;
+    let bool closed = false;
+    let int session = 0;
+    let int last = 0;
+  }
+
+  init(ActorRef<Counter> counter): void using state.write {
+    self.handle_state(critical-write |s| -> { s.counter = counter; });
+  }
+
+  receive(ActorMail<DoorMail> mail): void using state.read, state.write {
+    do match mail.value over
+      on Owner { op, epoch, incarnation } -> {
+        self.handle_state(critical-write |s| -> {
+          if s.epoch == 0 do
+            s.epoch = epoch;
+            s.incarnation = incarnation;
+          else
+            if epoch > s.epoch do s.closed = true; fi
+          fi
+        });
+        if op neq "" do reply(op, "none"); fi
+      }
+      on Deliver as call -> { self.deliver(call.op, call.session, call.epoch, call.incarnation, call.id, call.body); }
+    end
+  }
+end
+
+mtd (mut self: Door) deliver(String op, int session, int epoch, int incarnation, int id, String body): void {
+  val heard = self.handle_state(critical-read |s| -> delivery.session(s.session, session));
+  // Nobody waits for an answer in an earlier session.
+  if heard == 2 do reply(op, "none"); return; fi
+  if heard == 1 do self.handle_state(critical-write |s| -> { s.session = session; s.last = 0; }); fi
+  // The journal compares the bodies and has the answers.
+  val verdict = self.handle_state(critical-read |s| -> delivery.admit(
+    !s.closed && s.epoch == epoch && s.incarnation == incarnation, s.last, id, true, false));
+  if verdict == 4 do reply(op, "returned " + to_string(epoch)); return; fi
+  if verdict > 4 do reply(op, "none"); return; fi
+  self.handle_state(critical-write |s| -> { s.last = id; });
+  val counter = self.handle_state(critical-read |s| -> s.counter);
+  if counter.send(CounterMail.Handle { op: op, body: body }).is_err() do
+    panic! new Error("the counter's mailbox is full");
+  fi
+}
+
+// Digits only, or zero.
+fnc number(String text): int {
+  val points = text.codepoints();
+  let int total = 0;
+  if points.size > 15 do return 0; fi
+  for (let int i = 0; i < points.size; i++) {
+    val digit = points.get(i) - 48;
+    if digit < 0 || digit > 9 do return 0; fi
+    set total <- total * 10 + digit;
+  }
+  return total;
+}
+
+// What the journal says to the counter. A line that it does not know closes it.
+fnc news(Array<String> words): CounterMail {
+  val kind = words.get(0);
+  if kind eq "event" && number(words.get(2)) > 0 do return CounterMail.Event { change: number(words.get(2)) }; fi
+  if kind eq "page" do return CounterMail.Page; fi
+  if kind eq "ready" do return CounterMail.Ready; fi
+  if kind eq "saved" do return CounterMail.Saved { op: words.get(2) }; fi
+  if kind eq "repeated" do return CounterMail.Repeated { op: words.get(2), reply: words.get(3) }; fi
+  if kind eq "conflict" do return CounterMail.Conflict { op: words.get(2) }; fi
+  return CounterMail.Lost;
+}
+
+// Hands each line to the actor that it is for.
+define serial actor Desk receives String emits String as
+  state { let ActorRef<Counter> counter; let ActorRef<Door> one; let ActorRef<Door> two; }
+
+  init(ActorRef<Counter> counter, ActorRef<Door> one, ActorRef<Door> two): void using state.write {
+    self.handle_state(critical-write |s| -> { s.counter = counter; s.one = one; s.two = two; });
+  }
+
+  susp receive(ActorMail<String> mail): void using state.read {
+    val counter = self.handle_state(critical-read |s| -> s.counter);
+    val one = self.handle_state(critical-read |s| -> s.one);
+    val two = self.handle_state(critical-read |s| -> s.two);
+    val words = mail.value.split_literal(" ");
+    val asked = words.get(0) eq "ask";
+    let bool lost = false;
+    if asked && words.get(3) eq "owner" do
+      // One of them has to answer. This actor cannot print, because it has a pipe to stdout.
+      val epoch = number(words.get(4));
+      val incarnation = number(words.get(5));
+      set lost <- two.send(DoorMail.Owner { op: "", epoch: epoch, incarnation: incarnation }).is_err();
+      if one.send(DoorMail.Owner { op: words.get(2), epoch: epoch, incarnation: incarnation }).is_err() do set lost <- true; fi
+    fi
+    if asked && words.get(3) eq "deliver" do
+      val op = words.get(2);
+      val from = op.split_literal("-");
+      val call = DoorMail.Deliver {
+        op: op, session: number(from.get(1)), epoch: number(words.get(4)), incarnation: number(words.get(5)),
+        id: number(from.get(2)), body: words.get(6)
+      };
+      if from.get(0) eq "1" do set lost <- one.send(call).is_err(); else set lost <- two.send(call).is_err(); fi
+    fi
+    if words.get(0) eq "restore" do
+      // `at 0` says that the counter does not know the form. Then it gets all events.
+      val saved = words.get(3).split_literal(":");
+      if saved.get(0) eq "v1" do
+        set lost <- counter.send(CounterMail.Restore { count: number(words.get(2)), total: number(saved.get(1)) }).is_err();
+      fi
+    else
+      if !asked do set lost <- counter.send(news(words)).is_err(); fi
+    fi
+    if lost do throw! new Error("a mailbox is full"); fi
+    await emit("");
+  }
+end
+
+pub susp fnc main(): int {
+  val counter = await spawn Counter();
+  val one = await spawn Door(counter);
+  val two = await spawn Door(counter);
+  val desk = spawn Desk(counter, one, two) under workers;
+  val setup = stdio.in.stream() pipe desk pipe stdio.out;
+  if setup.is_err() do return 1; fi
+  val graph = (take! setup).unwrap();
+  val completion = await graph.get_done();
+  stop! desk;
+  await desk.get_done();
+  return completion.is_err() ? 3 : 0;
+}

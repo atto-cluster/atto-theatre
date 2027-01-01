@@ -20,6 +20,9 @@ time = "=0.3.44"
 live = []
 # Needs the compiled programs of `guests/` in ATTO_FRONT and ATTO_STAGE.
 proxies = []
+# The same, with ATTO_LEDGER for ATTO_STAGE. Also needs `atto-eventlog-net` in
+# ATTO_JOURNAL_NODE and `atto-eventlog-owner` in ATTO_JOURNAL_OWNER.
+journal = []
 
 [[test]]
 name = "recovery"
@@ -28,3 +31,7 @@ required-features = ["live"]
 [[test]]
 name = "proxies"
 required-features = ["proxies"]
+
+[[test]]
+name = "journal"
+required-features = ["journal"]
