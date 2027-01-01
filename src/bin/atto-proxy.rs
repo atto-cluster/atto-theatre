@@ -8,7 +8,7 @@ use atto_wire::{Frame, Kind};
 use rustls::{ClientConnection, StreamOwned};
 use std::collections::HashMap;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -50,8 +50,6 @@ struct Link {
     answer: Duration,
     patience: Duration,
     program: Arc<Program>,
-    /// The open connection, so that a newer route can cut it while a call waits.
-    open: Arc<Mutex<Option<TcpStream>>>,
 }
 
 fn main() {
@@ -79,7 +77,6 @@ fn main() {
         };
         let id = |text| number(text).unwrap_or_else(|| stop("not an ID"));
         let (tx, rx) = channel();
-        let open = Arc::new(Mutex::new(None));
         let link = Link {
             name: name.clone(),
             sender: id(sender),
@@ -93,15 +90,11 @@ fn main() {
             answer: wait("answer_ms"),
             patience: wait("patience_ms"),
             program: program.clone(),
-            open: open.clone(),
         };
-        links.insert(name.clone(), (tx, open));
+        links.insert(name.clone(), tx);
         thread::spawn(move || link.run(&rx));
     }
-    let writers: HashMap<_, _> = links
-        .iter()
-        .map(|(n, (tx, _))| (n.clone(), tx.clone()))
-        .collect();
+    let writers = links.clone();
     let asked: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
     let answered = asked.clone();
     thread::spawn(move || {
@@ -141,18 +134,16 @@ fn main() {
                     false => program.tell(format_args!("ask {name} {rest}")),
                 }
             }
-            (["route", name, route], Some((tx, open))) if route.parse::<Route>().is_ok() => {
+            (["route", name, route], Some(tx)) if route.parse::<Route>().is_ok() => {
                 let route: Route = route.parse().unwrap();
                 let newest = newest.entry(name.to_string()).or_insert(0);
                 if route.epoch <= *newest {
                     continue;
                 }
                 *newest = route.epoch;
+                // A call on its way still waits for the last owner, for `answer_ms` at most:
+                // that owner may say that it did not run it.
                 let _ = tx.send(Event::Route(route));
-                // A call that waits on the old route has to hear of it.
-                if let Some(old) = open.lock().unwrap().take() {
-                    let _ = old.shutdown(Shutdown::Both);
-                }
             }
             _ => print(format_args!("unreadable {line}")),
         }
@@ -227,6 +218,7 @@ impl Link {
                     turned_away |= matches!(outcome, Outcome::TurnedAway);
                     trouble = trouble.or(Some(Instant::now()));
                     next_try = Instant::now() + pause;
+                    pause = self.longer(pause);
                 }
                 // Connect only when no event waits. A call for the last connection
                 // would otherwise come back after the news of the next one.
@@ -246,7 +238,7 @@ impl Link {
                             self.program
                                 .tell(format_args!("up {} {epoch} {incarnation}", self.name));
                         } else {
-                            pause = (pause * 2).min(self.patience / 4).max(TICK);
+                            pause = self.longer(pause);
                             next_try = Instant::now() + pause;
                         }
                     }
@@ -259,6 +251,10 @@ impl Link {
                 self.tell("giveup");
             }
         }
+    }
+
+    fn longer(&self, pause: Duration) -> Duration {
+        (pause * 2).min(self.patience / 4).max(TICK)
     }
 
     fn tell(&self, news: &str) {
@@ -276,7 +272,6 @@ impl Link {
         );
         let io = io.ok()?;
         io.sock.set_read_timeout(Some(self.answer)).ok()?;
-        *self.open.lock().unwrap() = Some(io.sock.try_clone().ok()?);
         Some(io)
     }
 
