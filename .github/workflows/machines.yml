@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-open-infra/atto-eventlog.rs
-          ref: 000a49d19888b4caecf548cec2dcbc5f6192f933
+          ref: 822ddeb2c37681ba0c3eabc5e79fe69ca74d44b8
           path: eventlog
           persist-credentials: false
       - name: Prepare the slow network

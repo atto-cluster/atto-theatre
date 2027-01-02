@@ -265,3 +265,107 @@ fn no_call_runs_twice_on_a_network_that_keeps_failing() {
     assert!(processed > 0 && cuts > 0);
     assert!((processed..=processed + doubt).contains(&total));
 }
+
+#[test]
+fn a_wrong_route_cannot_retire_a_senders_answer() {
+    let mut command = Command::new(program("ATTO_STAGE"));
+    command.args(["--carriers", "2", "--"]);
+    let mut stage = Process::spawn(command);
+    stage.tell("owner 2 11");
+    let call = "deliver 1 5 2 11 1 add:3";
+    for (input, answer) in [
+        (call, "processed 1 5 1 total:3"),
+        ("deliver 1 6 1 11 1 add:9", "returned 1 6 1 1"),
+        (call, "processed 1 5 1 total:3"),
+        ("deliver 1 6 2 12 1 add:9", "returned 1 6 1 2"),
+        ("deliver 1 5 2 11 2 add:1", "processed 1 5 2 total:4"),
+        ("deliver 1 6 2 11 1 add:2", "processed 1 6 1 total:6"),
+    ] {
+        stage.tell(input);
+        assert_eq!(
+            stage.lines.recv_timeout(Duration::from_secs(10)).unwrap(),
+            answer
+        );
+    }
+}
+
+#[test]
+fn a_new_epoch_reusing_an_incarnation_cannot_retry_a_memory_call() {
+    let mut command = Command::new(program("ATTO_FRONT"));
+    command.args(["--carriers", "2", "--"]);
+    let mut front = Process::spawn(command);
+    front.tell("up alice 1 11 memory");
+    front.tell("ask alice op add:1");
+    assert_eq!(
+        front.lines.recv_timeout(Duration::from_secs(10)).unwrap(),
+        "send alice 1 1 11 add:1"
+    );
+    front.tell("down alice");
+    front.tell("up alice 2 11 memory");
+    assert_eq!(
+        front.lines.recv_timeout(Duration::from_secs(10)).unwrap(),
+        "said alice op unknown"
+    );
+}
+
+#[test]
+fn a_wrong_route_cannot_displace_the_connection_of_a_valid_session() {
+    use atto_theatre::remote::{answer_to, returns, CALL, PROCESSED};
+    use atto_wire::{Frame, Kind};
+    use std::io::Write;
+    let mut world = World::new();
+    let (stage, epoch) = world.place(1, 11);
+    let dir = world.dir.path().join("front");
+    let file = |name| std::fs::read(dir.join(name)).unwrap();
+    let connect = || {
+        let io = atto_transport::connect(
+            stage.address,
+            "localhost".into(),
+            file("ca.der"),
+            file("cert.der"),
+            file("key.der"),
+        )
+        .unwrap();
+        io.sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        io
+    };
+    let call = Frame {
+        kind: Kind::Send,
+        schema: CALL,
+        sender: 1,
+        actor: ACTOR,
+        correlation: 1,
+        incarnation: 11,
+        epoch,
+        payload: [5u64.to_be_bytes().as_slice(), b"add:1"].concat(),
+    };
+    let wrong = Frame {
+        epoch: epoch + 1,
+        payload: [6u64.to_be_bytes().as_slice(), b"add:9"].concat(),
+        ..call.clone()
+    };
+    let mut valid = connect();
+    let mut stale = connect();
+    for (io, request) in [(&mut valid, &call), (&mut stale, &wrong)] {
+        request.write(&mut *io).unwrap();
+        io.flush().unwrap();
+        let reply = Frame::read(io).unwrap();
+        if request == &wrong {
+            assert!(returns(request, &reply));
+        } else {
+            assert_eq!(
+                answer_to(request, &reply),
+                Some((PROCESSED, "total:1".into()))
+            );
+        }
+    }
+    call.write(&mut valid).unwrap();
+    valid.flush().unwrap();
+    let reply = Frame::read(&mut valid).unwrap();
+    assert_eq!(
+        answer_to(&call, &reply),
+        Some((PROCESSED, "total:1".into()))
+    );
+}
